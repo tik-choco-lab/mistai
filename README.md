@@ -128,6 +128,45 @@ stream normally, without applying the task's effort. For low-level providers,
 set `options.reasoningEffort` for a default or keep the default in your callback.
 Existing three-argument callbacks remain compatible.
 
+## Decision models (System One)
+
+`requestDecision` calls `POST {baseUrl}/systemone`, the decision endpoint that
+Ollama serves at `http://localhost:11434/v1/systemone`. A decision model answers
+typed questions about a `state` with probabilities, not generated text. There
+is one JSON response and no streaming.
+
+```ts
+import { requestDecision } from '@tik-choco/mistai'
+
+const res = await requestDecision(
+  { baseUrl: 'http://localhost:11434/v1', model: 'nimble' }, // or resolveModel(...)
+  {
+    state: { message: 'I was charged twice' },
+    questions: {
+      refund: { type: 'noul', instructions: 'Is a refund requested?' },
+      topic: { type: 'choice', instructions: 'Topic?', criteria: { billing: 'Payments', tech: null } },
+      tone: { type: 'score', instructions: 'Tone', criteria: ['calm', 'annoyed', 'angry'] },
+    },
+  },
+)
+res.answers.refund // { type: 'noul', noul: 0.91 }   probability of true
+res.answers.topic  // { type: 'choice', choice, probabilities, confidence }
+res.answers.tone   // { type: 'score', score, legend, probabilities, confidence }
+```
+
+- **Auth:** `Authorization: Bearer` is sent only when `apiKey` is set. A local
+  Ollama needs no key.
+- **Model:** `request.model` overrides `target.model`. `images` (raw base64)
+  and `keepAlive` are optional.
+- **Errors:** A server `error` becomes `MistaiError` with `UPSTREAM_HTTP_ERROR`,
+  and `details.status` holds the HTTP status. A malformed body becomes
+  `UPSTREAM_BAD_RESPONSE`. Answer types the library does not know are passed
+  through unchanged.
+- **Rooms:** For a `mist-network://<room>` target, the request travels over the
+  oai tunnel as `/systemone`. `RoomProviderService` forwards that path to the
+  shared model, so a provider can share a decision model the same way it
+  shares a chat model.
+
 ## Preact settings and providing
 
 ```tsx

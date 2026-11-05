@@ -31,7 +31,7 @@ export function inboundTarget(config: SharedLlmConfigV1, shared: ModelRefV1[], m
 }
 export function roomOaiUpstream(config: SharedLlmConfigV1, shared: ModelRefV1[]): OaiUpstreamResolver {
   return (path, body) => {
-    if (!['/chat/completions', '/models', '/embeddings'].includes(path)) return null;
+    if (!['/chat/completions', '/models', '/embeddings', '/systemone'].includes(path)) return null;
     const requested = typeof (body as { model?: unknown })?.model === 'string' ? (body as { model: string }).model : '';
     const target = inboundTarget(config, shared, requested);
     if (!target) return null;
