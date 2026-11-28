@@ -36,22 +36,13 @@ TypeScript 製、ブラウザ向けです。トランスポートは同梱して
 
 ## 導入
 
-npm では配布していません。GitHub から入れてください。インストール時に `prepare` スクリプトが
-`dist/` をビルドします。
-
-```json
-{
-  "dependencies": {
-    "@tik-choco/mistai": "github:tik-choco-lab/mistai#v0.8.0"
-  }
-}
+```sh
+npm install @tik-choco/mistai
 ```
 
-`#v0.8.0` を外すと既定ブランチを追跡します。兄弟ディレクトリでライブラリとアプリを並行開発する
-場合は `"file:../mistai"` にすると変更のたびに入れ直さずに済みます。先に mistai 側で
-`npm install` を一度実行し、`prepare` に `dist/` を作らせてください。
-
-`preact` は任意の peerDependency で、`/preact` サブパスを使うときだけ必要です。
+`preact` は任意の peerDependency で、`/preact` サブパスを使うときだけ必要です。兄弟ディレクトリで
+ライブラリとアプリを並行開発する場合は `"file:../mistai"` にすると変更のたびに入れ直さずに済みます。
+先に mistai 側で `npm install` を一度実行し、`prepare` に `dist/` を作らせてください。
 
 ## 使い方
 

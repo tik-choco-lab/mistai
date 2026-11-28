@@ -1,4 +1,4 @@
-# mistai 0.10.3
+# mistai 0.10.5
 
 A TypeScript library for shared HTTP model connections and peer-to-peer AI rooms.
 Chat, TTS, STT and an OpenAI HTTP tunnel share one injected transport. Optional
@@ -8,6 +8,8 @@ Preact settings give apps the same Connections / Tasks / Sharing interface.
 0.10.1 renders the TTS speed as the same choice picker as the other task rows (presets plus "provider default", which clears the stored speed).
 0.10.2 exports `Switch` (`@tik-choco/mistai/preact`), the single on/off control for settings screens; its `.mistai-switch` styles in `ui.css` also work outside `.mistai-surface`. Use a checkbox only for picking items from a set.
 0.10.3 keeps the model name visible in narrow pickers (the source label shrinks first) and labels "provider default" in ja/zh without English.
+0.10.4 stops the provider/consumer hello ping-pong.
+0.10.5 is the first npm release. It follows mistlib 0.7.1 event codes (peer connected 2, disconnected 3), adds the decision API client (`requestDecision`) and sorts model and voice lists alphabetically.
 See the [0.9 migration notes](#migration-from-09-to-010) for provider callbacks.
 The 0.9.0 **breaking 0.x release** replaced presets with `{ providerId, model }`
 references. Rooms are providers, and temperature is never sent upstream. See the
@@ -15,18 +17,12 @@ references. Rooms are providers, and temperature is never sent upstream. See the
 
 ## Install
 
-Install from GitHub or a sibling checkout; `prepare` builds the distribution:
-
-```json
-{
-  "dependencies": {
-    "@tik-choco/mistai": "github:tik-choco-lab/mistai#v0.10.0"
-  }
-}
+```sh
+npm install @tik-choco/mistai
 ```
 
-The release tag becomes usable when the maintainer publishes it. During rollout,
-use `"file:../mistai"`. Preact is an optional peer dependency used by `/preact`.
+Preact is an optional peer dependency used by `/preact`. To develop mistai next to an app,
+use `"file:../mistai"` and run `npm install` in mistai once so `prepare` builds `dist/`.
 
 ## Shared connections and references
 

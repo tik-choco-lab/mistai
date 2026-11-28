@@ -35,20 +35,13 @@
 
 ## 安装
 
-未发布到 npm，请从 GitHub 安装 —— 安装过程中 `prepare` 脚本会构建 `dist/`：
-
-```json
-{
-  "dependencies": {
-    "@tik-choco/mistai": "github:tik-choco-lab/mistai#v0.8.0"
-  }
-}
+```sh
+npm install @tik-choco/mistai
 ```
 
-去掉 `#v0.8.0` 则跟随默认分支。若要在同级目录中同时开发库与应用，用 `"file:../mistai"` 可以免去
-每次改动后的重新安装 —— 请先在 mistai 目录里执行一次 `npm install`，让 `prepare` 生成 `dist/`。
-
-`preact` 是可选的 peerDependency，仅在使用 `/preact` 子路径时需要。
+`preact` 是可选的 peerDependency，仅在使用 `/preact` 子路径时需要。若要在同级目录中同时开发库与应用，
+用 `"file:../mistai"` 可以免去每次改动后的重新安装 —— 请先在 mistai 目录里执行一次 `npm install`，
+让 `prepare` 生成 `dist/`。
 
 ## 用法
 
