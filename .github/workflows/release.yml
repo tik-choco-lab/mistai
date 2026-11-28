@@ -2,6 +2,7 @@ name: Release
 
 # A push to main whose package.json version is not on npm yet stages it via OIDC trusted publishing;
 # it goes live once a maintainer approves it.
+# Node 24: on Node 26 the built-in localStorage shadows happy-dom's in the Preact tests.
 on:
   push:
     branches: [main]
@@ -25,7 +26,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
-          node-version: 'lts/*'
+          node-version: '24'
           check-latest: true
           registry-url: https://registry.npmjs.org
       - run: npm ci
