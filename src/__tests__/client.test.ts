@@ -275,12 +275,22 @@ describe("ConsumerClient", () => {
       phase: "connected",
       providerId: "prov1",
       models: ["m1"],
-      voices: ["alloy", "verse", "coral"],
+      voices: ["alloy", "coral", "verse"],
       providers: [
         { id: "prov1", models: ["m1"], voices: ["alloy", "verse"], services: ["chat", "tts"] },
         { id: "prov2", models: undefined, voices: ["alloy", "coral"], services: ["chat", "tts"] },
       ],
     });
+  });
+
+  it("returns the models/voices union sorted regardless of provider arrival order", async () => {
+    const { client, nodes } = makeClient();
+    await client.connect("room1");
+    nodes[0].emit(EVENT_RAW, "prov1", encode({ v: 1, type: "provider_hello", services: ["chat", "tts"], models: ["zeta", "alpha"], voices: ["verse", "alloy"] }));
+    nodes[0].emit(EVENT_RAW, "prov2", encode({ v: 1, type: "provider_hello", services: ["chat", "tts"], models: ["mid", "alpha"], voices: ["coral"] }));
+    const status = client.status as { models?: string[]; voices?: string[] };
+    expect(status.models).toEqual(["alpha", "mid", "zeta"]);
+    expect(status.voices).toEqual(["alloy", "coral", "verse"]);
   });
 
   it("omits voices from connected status when no provider advertised any", async () => {

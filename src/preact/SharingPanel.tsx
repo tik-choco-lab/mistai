@@ -52,7 +52,7 @@ export function SharingPanel({ settings, onSetRoomProvide, onAddProvider, onUpda
   const isShared = (ref: ModelRefV1) => allShared.some(value => sameModel(value, ref))
   const groups = http.map(provider => {
     const models = [...new Set([...(provider.models ?? []), ...allShared.filter(ref => ref.providerId === provider.id).map(ref => ref.model)])]
-    models.sort((a, b) => Number(isShared({ providerId: provider.id, model: b })) - Number(isShared({ providerId: provider.id, model: a })))
+    models.sort((a, b) => Number(isShared({ providerId: provider.id, model: b })) - Number(isShared({ providerId: provider.id, model: a })) || a.localeCompare(b))
     const matches = models.filter(model => matchesModelQuery({ providerId: provider.id, model }, provider, query))
     return { provider, models: matches }
   })

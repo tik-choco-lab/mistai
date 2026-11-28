@@ -110,7 +110,7 @@ function unionModels(entries: ReadonlyArray<readonly [string, ProviderInfo]>): s
   if (advertised.length === 0) return undefined;
   const set = new Set<string>();
   for (const [, info] of advertised) for (const m of info.models!) set.add(m);
-  return [...set];
+  return [...set].sort((a, b) => a.localeCompare(b));
 }
 
 /** Union of `voices` across every provider entry that advertised one; undefined if none did. Same shape as unionModels — kept separate since a peer can advertise one list without the other. */
@@ -119,7 +119,7 @@ function unionVoices(entries: ReadonlyArray<readonly [string, ProviderInfo]>): s
   if (advertised.length === 0) return undefined;
   const set = new Set<string>();
   for (const [, info] of advertised) for (const v of info.voices!) set.add(v);
-  return [...set];
+  return [...set].sort((a, b) => a.localeCompare(b));
 }
 
 /**

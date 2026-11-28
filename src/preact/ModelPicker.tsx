@@ -117,7 +117,7 @@ function ChecklistPicker({ providers, value, inheritedValue, recent, onChange, l
       append({ ref: auto, text: t('models-auto', { provider: provider.label }), section, group: provider.id })
     }
     const known = [...new Set([...live, ...(provider.models ?? []), ...(checklist ? shared ?? [] : [...(assigned ? [assigned] : []), ...recent]).filter(ref => ref.providerId === provider.id).map(ref => ref.model)])]
-    if (checklist) known.sort((a, b) => Number(shared?.some(ref => sameModel(ref, { providerId: provider.id, model: b }))) - Number(shared?.some(ref => sameModel(ref, { providerId: provider.id, model: a }))))
+    known.sort((a, b) => (checklist ? Number(shared?.some(ref => sameModel(ref, { providerId: provider.id, model: b }))) - Number(shared?.some(ref => sameModel(ref, { providerId: provider.id, model: a }))) : 0) || a.localeCompare(b))
     known.filter(model => (voice || model !== NETWORK_VOICE_AUTO_MODEL) && matches({ providerId: provider.id, model })).forEach(model => {
       append({ ref: { providerId: provider.id, model }, text: model, section, group: provider.id, dim: room && !live.includes(model) })
     })

@@ -26,7 +26,7 @@ export function cacheRoomModels(room: string, models: string[]): void {
   const providers = config?.providers.filter(p => p.enabled !== false && isNetworkProviderBaseUrl(p.baseUrl) && roomIdFromBaseUrl(p.baseUrl) === room.trim()) ?? [];
   if (!config || !providers.length) return;
   for (const provider of providers) {
-    provider.models = [...new Set([...models, ...(provider.models ?? [])])];
+    provider.models = [...new Set([...models, ...(provider.models ?? [])])].sort((a, b) => a.localeCompare(b));
     provider.modelsFetchedAt = new Date().toISOString();
     setStatus(provider, { phase: 'ok' });
   }

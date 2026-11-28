@@ -55,7 +55,7 @@ export function TwoPaneModelPicker({ providers, value, inheritedValue, recent, o
     const status = statuses[p.id]
     const live = status?.phase === 'connected' ? status.models ?? [] : []
     const models = [...new Set([...(voice && room ? [NETWORK_VOICE_AUTO_MODEL] : []), ...live, ...(p.models ?? []), ...recents.filter(e => e.provider.id === p.id).map(e => e.ref.model)])].filter(m => m !== NETWORK_VOICE_AUTO_MODEL || (voice && room))
-    models.sort((a, b) => Number(b === NETWORK_VOICE_AUTO_MODEL) - Number(a === NETWORK_VOICE_AUTO_MODEL) || Number(sameModel(assigned, { providerId: p.id, model: b })) - Number(sameModel(assigned, { providerId: p.id, model: a })))
+    models.sort((a, b) => Number(b === NETWORK_VOICE_AUTO_MODEL) - Number(a === NETWORK_VOICE_AUTO_MODEL) || Number(sameModel(assigned, { providerId: p.id, model: b })) - Number(sameModel(assigned, { providerId: p.id, model: a })) || a.localeCompare(b))
     const matches = models.filter(model => matchesModelQuery({ providerId: p.id, model }, p, query)).map(model => entry({ providerId: p.id, model }, p))
     const fetch = modelFetchStatus(p)
     const state = fetch?.phase === 'fetching' ? t('models-fetching') : fetch?.phase === 'error' ? t('models-fetch-failed') : room ? t(statuses[p.id]?.phase === 'connected' ? 'models-live' : 'sharing-disconnected') : ''
