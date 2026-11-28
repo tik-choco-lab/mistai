@@ -57,5 +57,8 @@
     "preact": {
       "optional": true
     }
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }
