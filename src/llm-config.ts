@@ -210,6 +210,34 @@ export function subscribeLlmConfig(cb: (config: SharedLlmConfigV1 | null) => voi
 
 const configListeners = new Set<(config: SharedLlmConfigV1 | null) => void>();
 
+/** Synchronous snapshot with optional asynchronous persistence and change notifications. */
+export interface LlmConfigStore {
+  get(): SharedLlmConfigV1 | null;
+  set(config: SharedLlmConfigV1): void | Promise<void>;
+  subscribe?(cb: () => void): () => void;
+}
+
+export const localStorageLlmConfigStore: LlmConfigStore = {
+  get: loadLlmConfig,
+  set: saveLlmConfig,
+  subscribe: cb => subscribeLlmConfig(() => cb()),
+};
+
+/** An isolated, non-persistent store with the same timestamp and notification semantics. */
+export function createMemoryLlmConfigStore(initial?: SharedLlmConfigV1 | null): LlmConfigStore {
+  let config = initial ?? null;
+  const listeners = new Set<() => void>();
+  return {
+    get: () => config,
+    set(value) {
+      value = { ...value, updatedAt: new Date().toISOString() };
+      config = value;
+      listeners.forEach(cb => cb());
+    },
+    subscribe(cb) { listeners.add(cb); return () => { listeners.delete(cb); }; },
+  };
+}
+
 /** Trims whitespace and strips trailing slashes, so equivalent endpoints compare equal. */
 export function normalizeBaseUrl(url: string): string {
   return url.trim().replace(/\/+$/, "");

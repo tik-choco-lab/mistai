@@ -4,10 +4,10 @@ import { useSettingsI18n } from './i18n.js'
 import { useNetworkConsumerStatusWithTimestamp } from './hooks.js'
 import type { LlmProviderV1, ModelRefV1 } from '../llm-config.js'
 import { isNetworkProviderBaseUrl, roomIdFromBaseUrl } from '../llm-config.js'
-import { revalidateProviderModels } from '../model-catalog.js'
+import { useLlmEnvironment } from './environment.js'
 import type { ProviderSettings, RoomProvide } from './types.js'
 import { matchesModelQuery, sameModel } from './ModelPicker.js'
-import { ModelFetchState } from './ModelFetchState.js'
+import { ModelFetchState, ModelRefreshButton } from './ModelFetchState.js'
 import { useRoomProviderResult } from './room-providers.js'
 import { useAnimatedItems } from './SettingsMotion.js'
 import { AddConnectionPopup } from './AddConnectionPopup.js'
@@ -40,7 +40,8 @@ export function SharingPanel({ settings, onSetRoomProvide, onAddProvider, onUpda
 }) {
   const { t, getUiLanguage } = useSettingsI18n()
   const [query, setQuery] = useState('')
-  useEffect(() => { void revalidateProviderModels() }, [])
+  const { catalog, autoFetch } = useLlmEnvironment()
+  useEffect(() => { if (autoFetch) void catalog.revalidate() }, [catalog, autoFetch])
   const rooms = settings.providers.filter(p => p.enabled !== false && isNetworkProviderBaseUrl(p.baseUrl))
   const roomRows = useAnimatedItems(rooms)
   const http = settings.providers.filter(p => p.enabled !== false && !isNetworkProviderBaseUrl(p.baseUrl))
@@ -56,7 +57,7 @@ export function SharingPanel({ settings, onSetRoomProvide, onAddProvider, onUpda
     const matches = models.filter(model => matchesModelQuery({ providerId: provider.id, model }, provider, query))
     return { provider, models: matches }
   })
-  return <div class="sharing-panel" role="tabpanel">
+  return <>
     <div class="sharing-room-chips">{roomRows.map(({ item: room, phase }) => <div key={room.id} class={`settings-motion-item ${phase}`} inert={phase === 'leaving'}><RoomSharingChip room={room} provide={provideFor(room.id)} onChange={value => onSetRoomProvide(room.id, value)} /></div>)}<AddConnectionPopup roomOnly providers={settings.providers} availableRooms={rooms.filter(room => !provideFor(room.id).enabled)} onAddProvider={onAddProvider} onUpdateProvider={onUpdateProvider} onSelectRoom={selectRoom} /></div>
     {!rooms.length && <p class="hint">{t('sharing-no-rooms')}</p>}
     {!http.length && <p class="hint">{t('sharing-no-http')}</p>}
@@ -64,7 +65,7 @@ export function SharingPanel({ settings, onSetRoomProvide, onAddProvider, onUpda
       <input class="sharing-search" aria-label={t('models-search')} placeholder={t('models-search')} value={query} onInput={event => setQuery(event.currentTarget.value)} />
       <div class="sharing-models">
         {groups.map(({ provider, models }) => <section class="sharing-group" key={provider.id} data-provider-id={provider.id}>
-          <div class="sharing-group-heading"><strong>{provider.label}</strong><span class="provider-kind">HTTP</span><ModelFetchState provider={provider} /></div>
+          <div class="sharing-group-heading"><strong>{provider.label}</strong><span class="provider-kind">HTTP</span><ModelFetchState provider={provider} /><ModelRefreshButton provider={provider} /></div>
           {models.map(model => {
             const ref = { providerId: provider.id, model }
             return <div class="sharing-model-row" key={model} data-provider-id={provider.id} data-model={model} data-shared={isShared(ref)}>
@@ -80,5 +81,5 @@ export function SharingPanel({ settings, onSetRoomProvide, onAddProvider, onUpda
         </section>)}
       </div>
     </>}
-  </div>
+  </>
 }

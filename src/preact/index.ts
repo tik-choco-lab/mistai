@@ -22,6 +22,7 @@ export {
 // "../llm-config.js".
 export * from "./settings.js";
 export { useLlmConfig, useModelCatalog } from './hooks.js';
+export { LlmEnvironmentProvider, type LlmEnvironment, type LlmEnvironmentProviderProps } from './environment.js';
 export { useRoomProviders, type UseRoomProvidersOptions } from './room-providers.js';
 export { ModelPicker, matchesModelQuery, sameModel, modelKey } from './ModelPicker.js';
 export { TwoPaneModelPicker } from './TwoPaneModelPicker.js';

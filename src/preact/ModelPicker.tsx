@@ -5,7 +5,8 @@ import { useSettingsI18n } from './i18n.js'
 import type { LlmProviderV1, ModelRefV1 } from '../llm-config.js'
 import { roomConsumer, type ConsumerStatus } from '../rooms.js'
 import { isNetworkProviderBaseUrl, NETWORK_VOICE_AUTO_MODEL, roomIdFromBaseUrl } from '../llm-config.js'
-import { modelFetchStatus, revalidateProviderModels } from '../model-catalog.js'
+import { useLlmEnvironment } from './environment.js'
+import { ModelRefreshButton } from './ModelFetchState.js'
 import { useModelFetchStatus } from './hooks.js'
 import { ChevronDown } from './icons.js'
 import { usePopoverMotion } from './SettingsMotion.js'
@@ -16,16 +17,17 @@ export function matchesModelQuery(ref: ModelRefV1, provider: LlmProviderV1, quer
   return query.toLowerCase().trim().split(/\s+/).filter(Boolean).every(token => `${ref.model} ${provider.label}`.toLowerCase().includes(token))
 }
 export function useLiveModels(providers: LlmProviderV1[]) {
+  const { catalog } = useLlmEnvironment()
   const [statuses, setStatuses] = useState<Record<string, ConsumerStatus>>({})
   const key = providers.filter(p => p.enabled !== false && isNetworkProviderBaseUrl(p.baseUrl)).map(p => `${p.id}:${p.baseUrl}`).join('|')
   useEffect(() => {
     const stops = providers.filter(p => p.enabled !== false && isNetworkProviderBaseUrl(p.baseUrl)).map(p => {
-      const client = roomConsumer(roomIdFromBaseUrl(p.baseUrl))
+      const client = roomConsumer(roomIdFromBaseUrl(p.baseUrl), catalog)
       setStatuses(s => ({ ...s, [p.id]: client.status }))
       return client.onStatusChange(status => setStatuses(s => ({ ...s, [p.id]: status })))
     })
     return () => stops.forEach(stop => stop())
-  }, [key])
+  }, [key, catalog])
   return statuses
 }
 type Props = {
@@ -37,6 +39,7 @@ export function ModelPicker(props: Props) {
 }
 function ChecklistPicker({ providers, value, inheritedValue, recent, onChange, label, clearLabel, voice, shared, onToggle }: Props) {
   const { t, getUiLanguage } = useSettingsI18n()
+  const { catalog, autoFetch } = useLlmEnvironment()
   const pickerId = useId()
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
@@ -72,7 +75,7 @@ function ChecklistPicker({ providers, value, inheritedValue, recent, onChange, l
   }, [present, checklist])
   const statuses = useLiveModels(providers)
   useModelFetchStatus()
-  useEffect(() => { if (open || checklist) void revalidateProviderModels() }, [open, checklist])
+  useEffect(() => { if (autoFetch && (open || checklist)) void catalog.revalidate() }, [open, checklist, catalog, autoFetch])
   const enabled = providers.filter(p => p.enabled !== false && (!checklist || !isNetworkProviderBaseUrl(p.baseUrl)))
   const matches = (ref: ModelRefV1) => {
     const provider = enabled.find(p => p.id === ref.providerId)
@@ -109,7 +112,7 @@ function ChecklistPicker({ providers, value, inheritedValue, recent, onChange, l
     const room = isNetworkProviderBaseUrl(provider.baseUrl)
     const status = statuses[provider.id]
     const live = status?.phase === 'connected' ? status.models ?? [] : []
-    const fetchStatus = modelFetchStatus(provider)
+    const fetchStatus = catalog.status(provider)
     const state = fetchStatus?.phase === 'fetching' ? t('models-fetching') : fetchStatus?.phase === 'error' ? t('models-fetch-failed') : room ? t(status?.phase === 'connected' ? 'models-live' : 'models-cache') : provider.modelsFetchedAt ? t('models-ok', { count: provider.models?.length ?? 0 }) : t('models-cache')
     const section = `${provider.label} · ${room ? t('connection-room') : 'HTTP'} · ${state}`
     const auto = { providerId: provider.id, model: NETWORK_VOICE_AUTO_MODEL }
@@ -163,6 +166,7 @@ function ChecklistPicker({ providers, value, inheritedValue, recent, onChange, l
   }
   const list = <div ref={menu} class={`model-picker-menu ${checklist ? '' : 'model-picker-overlay'}`} inert={!open && !checklist} data-placement={position.up ? 'up' : 'down'} style={checklist ? undefined : { top: position.top, left: position.left, width: position.width, maxHeight: position.maxHeight, transform: position.up ? 'translateY(-100%)' : undefined }} onKeyDown={onKeyDown}>
       <input ref={input} aria-label={t('models-search')} placeholder={t('models-search')} value={query} onInput={event => setQuery(event.currentTarget.value)} role="combobox" aria-expanded="true" aria-controls={`model-options-${pickerId}`} aria-activedescendant={entries.length ? `model-option-${pickerId}-${activeIndex}` : undefined} />
+      {!autoFetch && <div class="model-fetch-actions">{enabled.map(provider => <span key={provider.id}>{provider.label} <ModelRefreshButton provider={provider} /></span>)}</div>}
       <div class="model-picker-results" id={`model-options-${pickerId}`} role="listbox" aria-multiselectable={checklist}>
         {entries.map((entry, i) => <div key={entry.ref ? modelKey(entry.ref) : 'clear'}>
           {entry.section && entry.group !== entries[i - 1]?.group && <div class="model-picker-group">{entry.section}</div>}

@@ -5,7 +5,8 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from 'preact/hook
 import { useSettingsI18n } from './i18n.js'
 import type { LlmProviderV1, ModelRefV1 } from '../llm-config.js'
 import { isNetworkProviderBaseUrl, NETWORK_VOICE_AUTO_MODEL } from '../llm-config.js'
-import { modelFetchStatus, revalidateProviderModels } from '../model-catalog.js'
+import { useLlmEnvironment } from './environment.js'
+import { ModelRefreshButton } from './ModelFetchState.js'
 import { useModelFetchStatus } from './hooks.js'
 import { matchesModelQuery, modelKey, sameModel, useLiveModels } from './ModelPicker.js'
 import { motionOptions, reducedMotion, usePopoverMotion } from './SettingsMotion.js'
@@ -14,6 +15,7 @@ type Props = { providers: LlmProviderV1[]; value?: ModelRefV1; inheritedValue?: 
 type Entry = { ref: ModelRefV1; text: string; provider: LlmProviderV1; dim?: boolean }
 export function TwoPaneModelPicker({ providers, value, inheritedValue, recent, onChange, label, name, clearLabel, voice }: Props) {
   const { t, getUiLanguage } = useSettingsI18n()
+  const { catalog, autoFetch } = useLlmEnvironment()
   const id = useId()
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
@@ -57,7 +59,7 @@ export function TwoPaneModelPicker({ providers, value, inheritedValue, recent, o
     const models = [...new Set([...(voice && room ? [NETWORK_VOICE_AUTO_MODEL] : []), ...live, ...(p.models ?? []), ...recents.filter(e => e.provider.id === p.id).map(e => e.ref.model)])].filter(m => m !== NETWORK_VOICE_AUTO_MODEL || (voice && room))
     models.sort((a, b) => Number(b === NETWORK_VOICE_AUTO_MODEL) - Number(a === NETWORK_VOICE_AUTO_MODEL) || Number(sameModel(assigned, { providerId: p.id, model: b })) - Number(sameModel(assigned, { providerId: p.id, model: a })) || a.localeCompare(b))
     const matches = models.filter(model => matchesModelQuery({ providerId: p.id, model }, p, query)).map(model => entry({ providerId: p.id, model }, p))
-    const fetch = modelFetchStatus(p)
+    const fetch = catalog.status(p)
     const state = fetch?.phase === 'fetching' ? t('models-fetching') : fetch?.phase === 'error' ? t('models-fetch-failed') : room ? t(statuses[p.id]?.phase === 'connected' ? 'models-live' : 'sharing-disconnected') : ''
     return { provider: p, matches, state, error: fetch?.error }
   })
@@ -97,13 +99,13 @@ export function TwoPaneModelPicker({ providers, value, inheritedValue, recent, o
   }, [present])
   useEffect(() => {
     if (!open) return
-    input.current?.focus({ preventScroll: true }); void revalidateProviderModels()
+    input.current?.focus({ preventScroll: true }); if (autoFetch) void catalog.revalidate()
     const outside = (event: PointerEvent) => {
       if (!menu.current?.contains(event.target as Node) && !trigger.current?.contains(event.target as Node)) { setOpen(false); requestAnimationFrame(() => trigger.current?.focus({ preventScroll: true })) }
     }
     document.addEventListener('pointerdown', outside)
     return () => document.removeEventListener('pointerdown', outside)
-  }, [open, present])
+  }, [open, present, autoFetch, catalog])
   useLayoutEffect(() => {
     const list = right.current
     if (!list || !open) return
@@ -148,6 +150,7 @@ export function TwoPaneModelPicker({ providers, value, inheritedValue, recent, o
     {warning && <p class="model-warning" role="status">{warning}</p>}
     {present && createPortal(<div ref={menu} class="mistai-surface model-picker-menu model-picker-overlay model-picker-two-pane" role="dialog" aria-label={label} inert={!open} data-placement={position.up ? 'up' : 'down'} style={{ top: position.top, left: position.left, width: position.width, height: position.height, transform: position.up ? 'translateY(-100%)' : undefined }} onKeyDown={keyboard}>
       <input ref={input} aria-label={t('models-search')} placeholder={t('models-search')} value={query} onFocus={() => setActive('search', 0)} onInput={e => { const next = e.currentTarget.value; if (!query.trim() || !next.trim()) setNarrow(''); setQuery(next); setActive('search', 0) }} />
+      {!autoFetch && <div class="model-fetch-actions">{enabled.filter(p => !enabled.some(p => p.id === selectedSource) || p.id === selectedSource).map(provider => <span key={provider.id}>{provider.label} <ModelRefreshButton provider={provider} /></span>)}</div>}
       <div class="model-picker-panes">
         <div ref={left} class="model-picker-sources" role="listbox" aria-label={t('models-sources')} tabIndex={-1} onFocus={event => { if (event.target === event.currentTarget && cursor.current.pane !== 'left') setActive('left', Math.max(0, sources.findIndex(s => s.id === selectedSource))) }} aria-activedescendant={active.pane === 'left' ? `source-${id}-${active.index}` : undefined}>
           {sources.map((s, i) => { const g = 'group' in s ? s.group : undefined; return <button type="button" tabIndex={-1} role="option" id={`source-${id}-${i}`} data-source-id={s.id} aria-selected={selectedSource === s.id} data-active={active.pane === 'left' && active.index === i} class={`model-source ${searching && g && !g.matches.length ? 'zero-matches' : ''}`} title={[s.label, g?.error ?? g?.state].filter(Boolean).join(' · ')} onClick={() => switchSource(s.id)}>

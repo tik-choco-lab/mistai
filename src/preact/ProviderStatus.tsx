@@ -5,17 +5,19 @@ import { useSettingsI18n } from './i18n.js'
 import { useModelFetchStatus } from './hooks.js'
 import type { LlmProviderV1 } from '../llm-config.js'
 import { isNetworkProviderBaseUrl } from '../llm-config.js'
-import { modelFetchStatus } from '../model-catalog.js'
+import { useLlmEnvironment } from './environment.js'
+import { ModelRefreshButton } from './ModelFetchState.js'
 import { useRoomProviderResult } from './room-providers.js'
 import { usePopoverMotion } from './SettingsMotion.js'
 
 export function ProviderStatus({ provider, status, updatedAt, provide }: { provider: LlmProviderV1; status: ConsumerStatus; updatedAt: number; provide: boolean }) {
   const { t, getUiLanguage } = useSettingsI18n()
+  const { catalog } = useLlmEnvironment()
   useModelFetchStatus()
   const result = useRoomProviderResult(provider.id)
   const room = isNetworkProviderBaseUrl(provider.baseUrl)
   const disabled = provider.enabled === false
-  const fetch = modelFetchStatus(provider)
+  const fetch = catalog.status(provider)
   const state = disabled ? 'offline' : room ? status.phase === 'connected' ? 'connected' : status.phase === 'error' ? 'error' : status.phase === 'idle' ? 'offline' : 'searching' : fetch?.phase === 'error' ? 'error' : fetch?.phase === 'fetching' ? 'searching' : provider.modelsFetchedAt ? 'connected' : 'offline'
   const text = disabled ? t('models-disabled') : room ? t(`connection-phase-${status.phase}`) : fetch?.phase === 'fetching' ? t('models-fetching') : fetch?.phase === 'error' ? t('models-fetch-error') : provider.modelsFetchedAt ? t('models-ok', { count: provider.models?.length ?? 0 }) : t('models-count', { count: provider.models?.length ?? 0 })
   const providing = !disabled && provide && result?.status === 'connected'
@@ -69,6 +71,7 @@ export function ProviderStatus({ provider, status, updatedAt, provide }: { provi
     <button ref={trigger} type="button" class="provider-status-trigger" data-state={state} data-providing={providing} data-fetch-state={room ? undefined : disabled ? 'disabled' : fetch?.phase ?? (provider.modelsFetchedAt ? 'ok' : 'cache')} aria-label={`${provider.label || provider.baseUrl}: ${text}`} aria-haspopup="dialog" aria-expanded={open} aria-controls={`provider-status-${id}`} title={details.join(' · ')} onMouseEnter={enter} onMouseLeave={leave} onClick={() => pinned ? close() : setPinned(true)}>
       <span class="provider-status-dot" aria-hidden="true" /><span class="provider-status-text">{text}</span>
     </button>
+    <ModelRefreshButton provider={provider} />
     {present && createPortal(<div ref={menu} id={`provider-status-${id}`} class="mistai-surface provider-status-popover model-picker-overlay" role="dialog" aria-label={`${provider.label || provider.baseUrl}: ${text}`} data-placement={position.up ? 'up' : 'down'} inert={!open} style={{ top: position.top, left: position.left, maxHeight: position.maxHeight, transform: position.up ? 'translateY(-100%)' : undefined }} onMouseEnter={enter} onMouseLeave={leave}>
       <strong>{provider.label || provider.baseUrl}</strong>{details.map((detail, index) => <p key={index} class={detail === error ? 'provider-status-error' : ''}>{detail}</p>)}
     </div>, document.body)}

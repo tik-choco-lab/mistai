@@ -1,14 +1,114 @@
 import { beforeEach, afterEach, expect, it, vi } from 'vitest';
 import { createSharedNodeScope } from '../shared-node.js';
-import { createRoomConsumers } from '../rooms.js';
-import { RoomProviderService, inboundTarget, resolveSharedTargets, roomOaiUpstream } from '../room-provider.js';
-import { emptyLlmConfig, createProvider, patchProvider, createRoomProvider, saveLlmConfig, resolveVoice } from '../llm-config.js';
+import { createRoomConsumers, getRoomConsumers, releaseRoomConsumersForCatalog } from '../rooms.js';
+import { RoomProviderService, inboundTarget, resolveSharedTargets, roomOaiUpstream, type VoiceListFetcher } from '../room-provider.js';
+import { emptyLlmConfig, createProvider, patchProvider, createRoomProvider, saveLlmConfig, resolveVoice, createMemoryLlmConfigStore } from '../llm-config.js';
+import { createModelCatalog } from '../model-catalog.js';
 import { EVENT_RAW } from '../node.js';
 import { encode } from '../protocol.js';
 import { FakeMistNode, flushMicrotasks } from './fake-node.js';
 beforeEach(()=>{const map=new Map<string,string>();vi.stubGlobal('localStorage',{getItem:(k:string)=>map.get(k)??null,setItem:(k:string,v:string)=>map.set(k,v)});});
 afterEach(()=>vi.unstubAllGlobals());
 function setup(){const config=emptyLlmConfig(),a=createProvider(config,'A'),b=createProvider(config,'B'),room=createRoomProvider(config,{roomId:'team'});patchProvider(config,a,{baseUrl:'https://a.test/v1',models:['raw']});patchProvider(config,b,{baseUrl:'https://b.test/v1',models:['raw']});config.defaultModel={providerId:a,model:'default'};return {config,a,b,room,shared:[{providerId:b,model:'raw'},{providerId:a,model:'raw'}]};}
+
+it('room consumers write advertised models to the supplied catalog and inherit TTS speed from its store', async () => {
+  const { config, room } = setup();
+  config.tts = { providerId: room.id, model: 'network-auto', speed: 1.5 };
+  const store = createMemoryLlmConfigStore(config), catalog = createModelCatalog({ store });
+  const node = new FakeMistNode('peer'), rooms = createRoomConsumers(createSharedNodeScope(() => node), { catalog });
+  const get = vi.spyOn(localStorage, 'getItem'), set = vi.spyOn(localStorage, 'setItem');
+  const client = rooms.roomConsumer('team');
+  try {
+    await client.connect('team');
+    node.emit(EVENT_RAW, 'provider', encode({ v: 1, type: 'provider_hello', models: ['room-model'], services: ['tts'] }), 'team');
+    expect(store.get()?.providers.find(p => p.id === room.id)?.models).toEqual(['room-model']);
+    expect(catalog.status(room.id)?.phase).toBe('ok');
+    expect(get).not.toHaveBeenCalled(); expect(set).not.toHaveBeenCalled();
+    const request = vi.spyOn(client, 'requestTts').mockResolvedValue(new Blob());
+    await rooms.requestRoomTts('team', { text: 'hello' });
+    expect(request).toHaveBeenCalledWith('team', { text: 'hello', speed: 1.5 });
+  } finally { rooms.disconnectRoom('team'); }
+});
+
+it('private catalog discovery reuses the shared node and releases only its own room handle', async () => {
+  const { config, room } = setup(), node = new FakeMistNode('peer');
+  const host = createRoomConsumers(createSharedNodeScope(() => node));
+  const hostClient = host.roomConsumer('team');
+  const store = createMemoryLlmConfigStore(config), catalog = createModelCatalog({ store });
+  await hostClient.connect('team');
+  const privateScope = getRoomConsumers(catalog);
+  const get = vi.spyOn(localStorage, 'getItem'), set = vi.spyOn(localStorage, 'setItem');
+  try {
+    expect(privateScope).not.toBe(host);
+    expect(privateScope.nodeId).toBe(host.nodeId);
+    await catalog.refresh(room.id, { force: true });
+    expect(node.joinedRooms).toEqual(['team']);
+    releaseRoomConsumersForCatalog(catalog);
+    expect(node.leftRooms).toEqual([]);
+    expect(hostClient.status.phase).toBe('searching');
+    expect(get).not.toHaveBeenCalled(); expect(set).not.toHaveBeenCalled();
+  } finally { releaseRoomConsumersForCatalog(catalog); host.disconnectRoom('team'); }
+  expect(node.leftRooms).toEqual(['team']);
+});
+
+it('room provider voice advertisements use an injected fetcher', async () => {
+  const { config, a, room } = setup();
+  config.tts = { providerId: a, model: 'speech' };
+  const node = new FakeMistNode('peer'), consumers = createRoomConsumers(createSharedNodeScope(() => node));
+  const fetchVoices = vi.fn(async () => ['custom-voice']), defaultFetch = vi.fn();
+  vi.stubGlobal('fetch', defaultFetch);
+  const manager = new RoomProviderService({ config, consumers, roomProvide: { [room.id]: { enabled: true, shared: [] } }, fetchVoices });
+  try {
+    expect(fetchVoices).toHaveBeenCalledExactlyOnceWith(config.providers.find(p => p.id === a), { signal: expect.any(AbortSignal) });
+    await flushMicrotasks();
+    expect(node.sentMessages().some(sent => sent.msg?.type === 'provider_hello' && sent.msg.voices?.includes('custom-voice'))).toBe(true);
+    expect(defaultFetch).not.toHaveBeenCalled();
+  } finally { manager.destroy(); }
+});
+
+it('room voice advertisements abort obsolete requests and use the resolved HTTP provider', async () => {
+  const { config, a, b, room } = setup();
+  // An unusable TTS ref falls back to the configured default HTTP provider.
+  config.tts = { providerId: 'missing', model: 'speech' };
+  const node = new FakeMistNode('peer'), consumers = createRoomConsumers(createSharedNodeScope(() => node));
+  const requests: { signal: AbortSignal; resolve: (voices: string[]) => void }[] = [];
+  const fetchVoices = vi.fn<VoiceListFetcher>((_, { signal }) => new Promise(resolve => requests.push({ signal, resolve })));
+  const options = { config, consumers, roomProvide: { [room.id]: { enabled: true, shared: [] } }, fetchVoices };
+  const manager = new RoomProviderService(options);
+  try {
+    expect(fetchVoices).toHaveBeenLastCalledWith(config.providers.find(p => p.id === a), { signal: requests[0].signal });
+    const next = structuredClone(config); next.tts = { providerId: b, model: 'speech' };
+    manager.update({ ...options, config: next });
+    expect(requests[0].signal.aborted).toBe(true);
+    expect(fetchVoices).toHaveBeenLastCalledWith(next.providers.find(p => p.id === b), { signal: requests[1].signal });
+    requests[0].resolve(['stale']); requests[1].resolve(['current']);
+    await flushMicrotasks();
+    expect(node.sentMessages().some(sent => sent.msg?.type === 'provider_hello' && sent.msg.voices?.includes('stale'))).toBe(false);
+    expect(node.sentMessages().some(sent => sent.msg?.type === 'provider_hello' && sent.msg.voices?.includes('current'))).toBe(true);
+    manager.update({ ...options, config: next, roomProvide: {} });
+    expect(requests[1].signal.aborted).toBe(true);
+  } finally { manager.destroy(); }
+});
+
+it('passes the same abort signal to the default voice endpoint and its fallback', async () => {
+  const { config, a, room } = setup();
+  config.tts = { providerId: a, model: 'speech' };
+  const node = new FakeMistNode('peer'), consumers = createRoomConsumers(createSharedNodeScope(() => node));
+  const fetchFn = vi.fn(async (_url: string, _init: RequestInit) => new Response('{}'));
+  vi.stubGlobal('fetch', fetchFn);
+  const manager = new RoomProviderService({ config, consumers, roomProvide: { [room.id]: { enabled: true, shared: [] } } });
+  try {
+    await vi.waitFor(() => expect(fetchFn).toHaveBeenCalledTimes(2));
+    const signal = fetchFn.mock.calls[0][1].signal;
+    expect(signal).toBeInstanceOf(AbortSignal);
+    expect(fetchFn.mock.calls[0][0]).toBe('https://a.test/v1/audio/voices');
+    expect(fetchFn.mock.calls[1][0]).toBe('https://a.test/v1/voices');
+    expect(fetchFn.mock.calls[1][1].signal).toBe(signal);
+    expect(signal?.aborted).toBe(false);
+    manager.destroy();
+    expect(signal?.aborted).toBe(true);
+  } finally { manager.destroy(); }
+});
 it('keeps multiple consumers over one node, filters room events and scopes outbound messages',async()=>{
   const node=new FakeMistNode('peer');const init=vi.spyOn(node,'init');const rooms=createRoomConsumers(createSharedNodeScope(()=>node));const a=rooms.roomConsumer(' a '),b=rooms.roomConsumer('b');expect(rooms.roomConsumer('a')).toBe(a);expect(a).not.toBe(b);await Promise.all([a.connect('a'),b.connect('b')]);expect(init).toHaveBeenCalledTimes(1);expect(node.joinedRooms).toEqual(['a','b']);expect(node.sent.map(s=>s.roomId)).toEqual(['a','b']);
   node.emit(EVENT_RAW,'remote',encode({v:1,type:'provider_hello',models:['only-a'],services:['chat']}),'a');expect(a.status).toMatchObject({phase:'connected',models:['only-a']});expect(b.status.phase).toBe('searching');rooms.disconnectRoom(' a ');expect(a.status.phase).toBe('idle');expect(b.status.phase).toBe('searching');expect(node.leftRooms).toEqual(['a']);rooms.disconnectRoom('b');

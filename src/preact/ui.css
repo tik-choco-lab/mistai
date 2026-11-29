@@ -292,6 +292,18 @@
 
 :where(.mistai-surface,.mistai-settings-layer) .model-picker-two-pane,
 :where(.mistai-surface,.mistai-settings-layer):is(.model-picker-two-pane) { padding: 12px; box-sizing: border-box; }
+:where(.mistai-surface,.mistai-settings-layer) .model-fetch-actions,
+:where(.mistai-surface,.mistai-settings-layer):is(.model-fetch-actions) { display: flex; flex-wrap: wrap; gap: 8px 12px; max-height: 96px; overflow-y: auto; flex: none; font-size: 12px; }
+:where(.mistai-surface,.mistai-settings-layer) .model-fetch-actions > span,
+:where(.mistai-surface,.mistai-settings-layer):is(.model-fetch-actions > span) { overflow-wrap: anywhere; }
+:where(.mistai-surface,.mistai-settings-layer) .model-fetch-button,
+:where(.mistai-surface,.mistai-settings-layer):is(.model-fetch-button),
+:where(.mistai-surface,.mistai-settings-layer) .voice-fetch-button,
+:where(.mistai-surface,.mistai-settings-layer):is(.voice-fetch-button) { margin: 4px 0; }
+:where(.mistai-surface,.mistai-settings-layer) .model-fetch-button:disabled,
+:where(.mistai-surface,.mistai-settings-layer):is(.model-fetch-button:disabled),
+:where(.mistai-surface,.mistai-settings-layer) .voice-fetch-button:disabled,
+:where(.mistai-surface,.mistai-settings-layer):is(.voice-fetch-button:disabled) { opacity: .6; cursor: default; }
 :where(.mistai-surface,.mistai-settings-layer) .model-picker-panes,
 :where(.mistai-surface,.mistai-settings-layer):is(.model-picker-panes) { display: grid; grid-template-columns: 200px minmax(0, 1fr); min-height: 0; flex: 1; gap: 10px; }
 :where(.mistai-surface,.mistai-settings-layer) .model-picker-sources,
@@ -356,8 +368,6 @@
 :where(.mistai-surface,.mistai-settings-layer):is(.model-picker-option:hover) { background: var(--primary-soft); }
 :where(.mistai-surface,.mistai-settings-layer) .connection-popup .model-warning,
 :where(.mistai-surface,.mistai-settings-layer):is(.connection-popup .model-warning) { margin: 0; }
-:where(.mistai-surface,.mistai-settings-layer) .connection-popup .settings-tab-highlight,
-:where(.mistai-surface,.mistai-settings-layer):is(.connection-popup .settings-tab-highlight) { width: calc((100% - 8px) / 2); }
 :where(.mistai-surface,.mistai-settings-layer) .connection-popup .provider-card-actions,
 :where(.mistai-surface,.mistai-settings-layer):is(.connection-popup .provider-card-actions) { justify-content: flex-end; }
 :where(.mistai-surface,.mistai-settings-layer) .connection-popup .provider-card-actions .primary-button,
@@ -423,11 +433,11 @@
 :where(.mistai-surface,.mistai-settings-layer) .settings-tab-bar,
 :where(.mistai-surface,.mistai-settings-layer):is(.settings-tab-bar) { position: relative; display: flex; flex-wrap: nowrap; gap: 0; padding: 4px; border: 0; background: var(--surface-2); border-radius: var(--radius-s); }
 :where(.mistai-surface,.mistai-settings-layer) .settings-tab-bar button,
-:where(.mistai-surface,.mistai-settings-layer):is(.settings-tab-bar button) { position: relative; z-index: 1; flex: 1; padding: 10px; border: 0; border-radius: var(--radius-s); color: var(--text-muted); background: transparent; cursor: pointer; }
+:where(.mistai-surface,.mistai-settings-layer):is(.settings-tab-bar button) { position: relative; z-index: 1; flex: 1; min-width: 0; padding: 10px; border: 0; border-radius: var(--radius-s); color: var(--text-muted); background: transparent; cursor: pointer; }
 :where(.mistai-surface,.mistai-settings-layer) .settings-tab-bar button.active,
 :where(.mistai-surface,.mistai-settings-layer):is(.settings-tab-bar button.active) { color: var(--text-strong); }
 :where(.mistai-surface,.mistai-settings-layer) .settings-tab-highlight,
-:where(.mistai-surface,.mistai-settings-layer):is(.settings-tab-highlight) { position: absolute; top: 4px; bottom: 4px; left: 4px; width: calc((100% - 8px) / 3); border-radius: var(--radius-s); background: var(--surface); box-shadow: var(--shadow-1); transition: transform var(--motion-base) var(--ease-out); }
+:where(.mistai-surface,.mistai-settings-layer):is(.settings-tab-highlight) { position: absolute; top: 4px; bottom: 4px; left: 4px; width: calc((100% - 8px) / var(--settings-tab-count, 3)); border-radius: var(--radius-s); background: var(--surface); box-shadow: var(--shadow-1); transition: transform var(--motion-base) var(--ease-out); }
 :where(.mistai-surface,.mistai-settings-layer) .provider-list,
 :where(.mistai-surface,.mistai-settings-layer):is(.provider-list) { display: grid; gap: 12px; }
 :where(.mistai-surface,.mistai-settings-layer) .provider-card,

@@ -12,4 +12,8 @@ for(const [name,file] of Object.entries(entries)){
   result+='\n## `'+name+'`\n\n';
   for(const value of [true,false])result+='**'+(value?'Values':'Types')+'**\n\n'+exports.filter(item=>item.value===value).map(item=>'`'+item.name+'`').join(', ')+'.\n\n';
 }
+result+='## Settings integration notes\n\n'+
+  '- `VoiceListFetcher = (provider: LlmProviderV1, options: { signal: AbortSignal }) => Promise<string[]>` (the standalone `fetchVoices` is unchanged).\n'+
+  '- `LlmSettingsProps.tabs?: LlmSettingsTab[]` controls visible tabs and order; `sharingPanel?: ComponentChildren | ((ctx: LlmSettingsSharingContext) => ComponentChildren)` replaces Sharing content.\n'+
+  '- Settings and HTTP / Room tabs support automatic activation with Left/Right (wraparound), Home/End, roving tabindex and ARIA panel links. See [api.md](api.md).\n';
 fs.writeFileSync('docs/exports.md',result);

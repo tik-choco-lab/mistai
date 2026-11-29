@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from 'preact/hooks';
-import { RoomProviderService, type RoomProviderOptions, type RoomProviderState } from '../room-provider.js';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { RoomProviderService, type RoomProviderOptions, type RoomProviderState, type VoiceListFetcher } from '../room-provider.js';
 import { getRoomConsumers } from '../rooms.js';
 import { resolveModelExact, providerKind, roomIdFromBaseUrl, type ModelRefV1 } from '../llm-config.js';
+import { defaultVoiceListFetcher } from '../voice-list.js';
 const results = new Map<string, RoomProviderState>();
 const listeners = new Set<() => void>();
 export interface UseRoomProvidersOptions extends RoomProviderOptions {
@@ -12,11 +13,12 @@ export interface UseRoomProvidersOptions extends RoomProviderOptions {
 export function useRoomProviders(options: UseRoomProvidersOptions): Record<string, RoomProviderState> {
   const service = useRef<RoomProviderService>();
   const latest = useRef(options); latest.current = options;
+  const fetchVoices = useMemo<VoiceListFetcher>(() => (provider, options) => (latest.current.fetchVoices ?? defaultVoiceListFetcher)(provider, options), []);
   const [states, setStates] = useState<Record<string, RoomProviderState>>({});
   const owned = useRef<string[]>([]);
   const joined = useRef(new Set<string>());
   useEffect(() => {
-    const manager = new RoomProviderService(latest.current); service.current = manager;
+    const manager = new RoomProviderService({ ...latest.current, fetchVoices }); service.current = manager;
     const sync = () => {
       owned.current.forEach(id => results.delete(id));
       const states = manager.states; owned.current = Object.keys(states);
@@ -26,7 +28,7 @@ export function useRoomProviders(options: UseRoomProvidersOptions): Record<strin
     sync(); const stop = manager.subscribe(sync);
     return () => { stop(); manager.destroy(); owned.current.forEach(id => results.delete(id)); listeners.forEach(fn => fn()); service.current = undefined; };
   }, [options.consumers]);
-  useEffect(() => { service.current?.update(options); }, [options.config, options.roomProvide, options.reasoningEffort, options.maxLogEntries]);
+  useEffect(() => { service.current?.update({ ...options, fetchVoices }); }, [options.config, options.roomProvide, options.reasoningEffort, options.maxLogEntries, fetchVoices]);
   const refsKey = JSON.stringify(options.taskRefs ?? []);
   useEffect(() => {
     const config = options.config, rooms = options.consumers ?? getRoomConsumers();

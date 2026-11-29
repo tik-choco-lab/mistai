@@ -57,6 +57,8 @@ function pickRandom<T>(items: readonly T[]): T {
 export interface OaiTunnelClientOptions {
   /** Factory for the app's vendored mist node (e.g. `(id) => new MistNode(id)`). */
   createNode: (nodeId: string) => MistNodeLike;
+  /** Explicit identity, avoiding a localStorage lookup. */
+  nodeId?: string;
   /**
    * localStorage key for this client's persistent node id. Apps using the
    * shared node facade (./shared-node.ts) multiplex every stack onto one
@@ -117,6 +119,7 @@ interface ClientSession {
  */
 export class OaiTunnelClient {
   private readonly createNode: (nodeId: string) => MistNodeLike;
+  private readonly nodeId?: string;
   private readonly nodeIdStorageKey: string;
   private readonly requestTimeoutMs: number;
   private session: ClientSession | null = null;
@@ -127,6 +130,7 @@ export class OaiTunnelClient {
 
   constructor(options: OaiTunnelClientOptions) {
     this.createNode = options.createNode;
+    this.nodeId = options.nodeId;
     this.nodeIdStorageKey = options.nodeIdStorageKey;
     this.requestTimeoutMs = options.requestTimeoutMs ?? OAI_REQUEST_TIMEOUT_MS;
   }
@@ -180,6 +184,7 @@ export class OaiTunnelClient {
       };
       const network = new Network({
         createNode: this.createNode,
+        nodeId: this.nodeId,
         nodeIdStorageKey: this.nodeIdStorageKey,
         callbacks: {
           onMessage: (fromId, msg) => {

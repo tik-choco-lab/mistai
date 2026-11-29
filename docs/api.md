@@ -7,7 +7,7 @@ TypeScript entry points. See [README](../README.md) for usage and migration note
 | --- | --- |
 | `@tik-choco/mistai` | Protocol, services, HTTP client, model catalog, room consumers/provider, shared node |
 | `@tik-choco/mistai/preact` | Settings, pickers, room/config/catalog hooks, status and log components |
-| `@tik-choco/mistai/llm-config` | Shared v1 localStorage configuration, resolution, CRUD and migration |
+| `@tik-choco/mistai/llm-config` | Shared v1 configuration, injectable storage, resolution, CRUD and migration |
 | `@tik-choco/mistai/identity` | DID keys, delegation chains, storage and pairing |
 | `@tik-choco/mistai/ui.css` | Settings and status styles, theme/motion tokens |
 
@@ -27,13 +27,58 @@ New model catalog:
   of 10 seconds, disabled-provider exclusion and superseded-connection guards.
 - `revalidateProviderModels()`, `modelFetchStatus(idOrProvider)`,
   `subscribeModelFetchStatus(cb)`, `cacheRoomModels(roomId, models)`.
+- `createModelCatalog(options?: ModelCatalogOptions): ModelCatalog` creates an
+  independent catalog (cache writes, status, in-flight requests and listeners).
+  `ModelCatalogOptions` accepts `store?: LlmConfigStore` and
+  `fetchModels?: ModelListFetcher`.
+
+```ts
+type ModelListFetcher = (
+  provider: LlmProviderV1,
+  options: { signal: AbortSignal },
+) => Promise<string[]>
+
+interface ModelCatalog {
+  readonly store: LlmConfigStore
+  readonly fetchModels?: ModelListFetcher
+  refresh(input: string | LlmProviderV1 | SharedLlmConfigV1,
+          options?: { force?: boolean }): Promise<void>
+  revalidate(): Promise<void>
+  status(input: string | LlmProviderV1): ModelFetchStatus | undefined
+  subscribeStatus(cb: () => void): () => void
+  cacheRoomModels(room: string, models: string[]): void
+}
+```
+
+The existing top-level catalog functions delegate to `defaultModelCatalog`
+backed by `localStorageLlmConfigStore`. HTTP discovery passes a normalized
+provider and a 15-second abort signal to the injected fetcher. Identical
+in-flight requests are deduplicated; obsolete connection results are discarded.
+An injected fetcher starts synchronously, and a new connection supersedes an
+old in-flight fetch rather than waiting for it. Room discovery still uses the
+Room consumer rather than the HTTP fetcher.
 
 New room consumers:
 
 - `createRoomConsumers(nodeScope, options?)`: returns scoped helpers and registers
   the default scope for the top-level helpers. Use the same factory from
   `createSharedNodeScope` for all stacks.
-- `roomConsumer(roomId)`, `disconnectRoom(roomId)`.
+  `RoomConsumersOptions` additionally accepts `store?: LlmConfigStore` and
+  `catalog?: ModelCatalog`. Advertised Room models are cached through that
+  catalog (a catalog is created for the store if omitted); the store supplies
+  the default TTS speed. When only a catalog is provided, its store is used.
+  Share the same store/catalog with the UI when using Room consumers.
+  With a non-local store, the scope uses a host-provided `nodeId?: string`,
+  an already initialized shared-node identity, or a session-only ID instead
+  of reading the persistent node ID from localStorage. `ConsumerClientOptions`
+  and `OaiTunnelClientOptions` also accept an explicit `nodeId`.
+- `roomConsumer(roomId, catalog?)`, `getRoomConsumers(catalog?)`,
+  `disconnectRoom(roomId)`. Supplying a catalog with a different store
+  isolates discovery consumers and their caches from the host's default scope.
+  They share the host's node factory; `releaseRoomConsumersForCatalog(catalog)`
+  disconnects only private discovery consumers. Providers that create their
+  own catalogs release these private consumers on unmount; hosts owning an
+  explicit catalog can call the release helper themselves.
 - `requestRoomChat(roomId: string, messages: ChatMessage[], options?: RoomChatOptions): Promise<string>`:
   the helper apps should use for streaming room chat. Options are
   `{ model?: string; reasoningEffort?: string; onDelta?: (delta: string, full: string) => void }`.
@@ -75,9 +120,16 @@ assignable. Returned audio uses the provider's actual MIME type.
 New provider:
 
 - `RoomProviderService({ config, roomProvide, consumers?, reasoningEffort?,
-  maxLogEntries? })`: `update(options)`, `subscribe(cb)`, `states`, `destroy()`.
+  maxLogEntries?, fetchVoices? })`: `update(options)`, `subscribe(cb)`, `states`, `destroy()`.
   Request effort is forwarded upstream as `reasoning_effort`; its absence uses
   the service's current `reasoningEffort` default (including after `update`).
+  `fetchVoices?: VoiceListFetcher` overrides HTTP discovery for Room voice
+  advertisements. This is also available in `useRoomProviders(options)`.
+  The callback type is `VoiceListFetcher = (provider: LlmProviderV1, options:
+  { signal: AbortSignal }) => Promise<string[]>`. Discovery is aborted when
+  the target changes or the providing Room stops; honor the supplied signal.
+  The standalone OpenAI-compatible `fetchVoices(baseUrl, apiKey?, fetchFn?)`
+  retains its existing signature.
 - `ProviderService(send, callLlm, { reasoningEffort?, onRequestLog?, maxLogEntries? })`:
   invokes `LlmCallFn(messages, model, onDelta, reasoningEffort?)` with the request's
   effort or the configured default. Pass it into `streamChatCompletion`'s config
@@ -111,6 +163,30 @@ preset/network data remain available for migration and survive saves unchanged.
 
 Preset CRUD/resolution and mirror-sync helpers are removed.
 
+Injectable storage (import from `@tik-choco/mistai/llm-config`):
+
+```ts
+interface LlmConfigStore {
+  get(): SharedLlmConfigV1 | null
+  set(config: SharedLlmConfigV1): void | Promise<void>
+  subscribe?(cb: () => void): () => void
+}
+
+const localStorageLlmConfigStore: LlmConfigStore
+function createMemoryLlmConfigStore(
+  initial?: SharedLlmConfigV1 | null,
+): LlmConfigStore
+```
+
+The default store wraps the legacy load/save/subscribe functions, retaining
+validation, timestamping and same-/cross-tab notifications. The memory store
+does not persist to browser storage and timestamps and notifies on writes.
+For an asynchronous backing store (e.g. Chrome extension storage), hydrate a
+synchronous in-memory snapshot before rendering. In `set`, update that snapshot
+before starting asynchronous persistence, stamp `updatedAt` if needed, and notify
+subscribers; also update the snapshot and notify them on external changes.
+Library writers clone snapshots before editing them.
+
 ## Preact
 
 `LlmSettings` has Connections / Tasks / Sharing tabs and accepts app-defined
@@ -119,11 +195,108 @@ adapters, `locale`, message overrides, `headerSection`, `extraSections`,
 `onClose`, `initialTab`, `title`, `className`, and optional controlled
 `config`/`onConfigChange`. Adapter types are listed in [exports.md](exports.md).
 
+Additional optional `LlmSettingsProps`:
+
+```ts
+configStore?: LlmConfigStore
+fetchModels?: ModelListFetcher
+fetchVoices?: VoiceListFetcher
+autoFetch?: boolean // inherited from the environment; default true
+tabs?: LlmSettingsTab[]
+sharingPanel?: ComponentChildren | ((ctx: LlmSettingsSharingContext) => ComponentChildren)
+
+type LlmSettingsTab = 'connection' | 'tasks' | 'sharing'
+interface LlmSettingsSharingContext { config: SharedLlmConfigV1 }
+```
+
+`tabs` specifies which tabs to show and in which order. Omitted, empty,
+duplicate or invalid lists use the default Connections / Tasks / Sharing.
+If the initial or currently selected tab is not visible, the first visible
+tab is selected. With only one tab the tab bar is omitted.
+`sharingPanel` replaces the default Sharing content with a node or a
+callback receiving the current shared config. Hiding the Sharing tab does
+not start or stop model provision: models are provided only when the app
+uses `useRoomProviders` / `RoomProviderService`.
+
+Both the Settings and HTTP / Room popup tab bars use automatic keyboard
+activation: Left / Right arrows move focus and selection, wrapping at
+either end; Home / End select and focus the first / last tab. Only the
+selected tab is in the Tab key order, and each tab is linked to its panel
+by `aria-controls` / `aria-labelledby`.
+
+When `config` is passed without `configStore`, Settings and its children use
+a controlled-store adapter, without accessing localStorage. Both
+migration (only when changed) and catalog-cache writes go through
+`onConfigChange`; input props are never mutated. Provide the updated config
+back on subsequent renders. If both `configStore` and `config` are supplied,
+the explicit store is authoritative.
+Room discovery also uses the scoped catalog; when the host Room consumers
+have a different store, a private discovery scope prevents them from writing
+the Settings snapshots to localStorage. Independently running host Room
+consumers retain their own configured storage and lifecycle.
+
+`LlmEnvironmentProvider` (from `@tik-choco/mistai/preact`) scopes configuration
+and discovery for Settings, the hooks and standalone model pickers:
+
+```ts
+interface LlmEnvironment {
+  store: LlmConfigStore
+  catalog: ModelCatalog
+  fetchVoices: VoiceListFetcher
+  autoFetch: boolean
+}
+interface LlmEnvironmentProviderProps extends Partial<LlmEnvironment> {
+  fetchModels?: ModelListFetcher
+  value?: Partial<LlmEnvironment>
+  children?: ComponentChildren
+}
+```
+
+Unspecified values inherit the enclosing environment; the default environment
+uses localStorage, the default catalog, the OpenAI voice helper and automatic
+discovery. A new store or model fetcher creates a matching catalog unless one
+is explicitly supplied. If specifying both a store and catalog, use the same
+store for both. Settings props override its environment (including the
+controlled-store adapter).
+
+Set `autoFetch={false}` to suppress model/voice discovery on mounting Settings
+or Sharing, opening pickers, and provider additions/URL/API-key edits. Manual
+per-provider model refresh and HTTP TTS voice refresh buttons become available.
+On click, each injected HTTP fetcher is called synchronously before any await
+or timer, so a host may request extension permissions in that user gesture.
+For example, using an app-defined `requestHostPermission(baseUrl)`:
+
+```tsx
+<LlmSettings
+  tasks={tasks}
+  localSettings={localSettings}
+  configStore={store}
+  autoFetch={false}
+  fetchModels={async (provider, { signal }) => {
+    if (!await requestHostPermission(provider.baseUrl)) throw new Error('Permission denied')
+    return fetchModels(provider, (url, init) => fetch(url, { ...init, signal }))
+  }}
+  fetchVoices={async (provider, { signal }) => {
+    if (!await requestHostPermission(provider.baseUrl)) throw new Error('Permission denied')
+    return fetchVoices(provider.baseUrl, provider.apiKey, (url, init) => fetch(url, { ...init, signal }))
+  }}
+/>
+```
+
+This flag controls settings/picker catalog discovery, not independently
+started Room participation, voice advertisements or chat/audio requests.
+Hosts should manage the permission/consent policy for those operations
+separately (including using `RoomProviderOptions.fetchVoices` if applicable).
+
 `LLM_SETTINGS_MESSAGES` has en/ja/zh-CN/zh-TW catalogs. Theme through
 `--mistai-*` CSS variables; portal surfaces retain the parent theme.
 
-- `useLlmConfig()` returns `{ config, save(mutate) }`, migrates shared storage
-  once and subscribes to changes.
+- `useLlmConfig(store?: LlmConfigStore)` returns `{ config, save(mutate) }`,
+  uses the explicit store or environment store, migrates on mount/store
+  changes, and subscribes to changes if the store supports subscriptions.
+  It caches its snapshot across renders and refreshes it on store
+  notifications, its own writes and store changes; unchanged values
+  retain their reference.
 - `useModelCatalog()` returns providers and catalog functions, subscribed to
   cache/status changes. Lists decide when to revalidate; the hook does not poll.
 - `useRoomProviders(options)` reconciles all providing rooms and the consumer

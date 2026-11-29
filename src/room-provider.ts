@@ -1,6 +1,7 @@
-import { resolveModelExact, resolveVoice, providerKind, roomIdFromBaseUrl, type ModelRefV1, type ResolvedLlmTargetV1, type SharedLlmConfigV1 } from './llm-config.js';
+import { resolveModelExact, resolveVoice, providerKind, roomIdFromBaseUrl, type LlmProviderV1, type ModelRefV1, type ResolvedLlmTargetV1, type SharedLlmConfigV1 } from './llm-config.js';
 import { Network } from './node.js';
-import { streamChatCompletion, fetchVoices } from './openai.js';
+import { streamChatCompletion } from './openai.js';
+import { defaultVoiceListFetcher } from './voice-list.js';
 import { ProviderService, rejectLlmRequest, type ProviderLogEntry } from './provider.js';
 import { VoiceProviderService, rejectVoiceRequest } from './voice-provider.js';
 import { OaiTunnelProvider, type OaiUpstreamResolver } from './tunnel.js';
@@ -48,8 +49,11 @@ export interface RoomProviderOptions {
   consumers?: RoomConsumers;
   reasoningEffort?: string;
   maxLogEntries?: number;
+  /** Host-supplied voice discovery, including any permission/consent checks. */
+  fetchVoices?: VoiceListFetcher;
 }
-type Session = { roomId: string; network: Network; voice: VoiceProviderService; tunnel: OaiTunnelProvider; state: RoomProviderState; helloKey: string; voices: string[]; voiceKey: string };
+export type VoiceListFetcher = (provider: LlmProviderV1, options: { signal: AbortSignal }) => Promise<string[]>;
+type Session = { roomId: string; network: Network; voice: VoiceProviderService; tunnel: OaiTunnelProvider; state: RoomProviderState; helloKey: string; voices: string[]; voiceKey: string; voiceFetch?: VoiceListFetcher; voiceController?: AbortController };
 
 /** Per-room services sharing the host's node, with live rebroadcast on edits. */
 export class RoomProviderService {
@@ -71,27 +75,40 @@ export class RoomProviderService {
   update(options: RoomProviderOptions): void {
     this.options = options;
     const wanted = options.config.providers.filter(p => p.enabled !== false && providerKind(p) === 'room' && options.roomProvide[p.id]?.enabled && roomIdFromBaseUrl(p.baseUrl));
-    for (const [id, s] of this.sessions) if (!wanted.some(p => p.id === id && roomIdFromBaseUrl(p.baseUrl) === s.roomId)) { s.network.destroy(); this.sessions.delete(id); }
+    for (const [id, s] of this.sessions) if (!wanted.some(p => p.id === id && roomIdFromBaseUrl(p.baseUrl) === s.roomId)) { s.voiceController?.abort(); s.network.destroy(); this.sessions.delete(id); }
     for (const provider of wanted) {
       let session = this.sessions.get(provider.id);
       if (!session) { session = this.start(provider.id, roomIdFromBaseUrl(provider.baseUrl)); this.sessions.set(provider.id, session); }
+      const target = this.voiceTarget('tts');
+      const voiceProvider = options.config.providers.find(p => p.id === target?.providerId);
+      const voiceKey = voiceProvider ? JSON.stringify([voiceProvider.id, voiceProvider.baseUrl, voiceProvider.apiKey]) : '';
+      const voiceFetch = options.fetchVoices ?? defaultVoiceListFetcher;
+      if (voiceKey !== session.voiceKey || voiceFetch !== session.voiceFetch) {
+        session.voiceFetch = voiceFetch;
+        session.voiceController?.abort();
+        session.voiceController = undefined;
+        session.voiceKey = voiceKey; session.voices = [];
+        if (voiceProvider) {
+          const current = session;
+          const controller = current.voiceController = new AbortController();
+          try {
+            void voiceFetch(voiceProvider, { signal: controller.signal }).then(voices => {
+              if (this.sessions.get(provider.id) !== current || controller.signal.aborted) return;
+              current.voices = voices.slice(0, 64);
+              const hello = this.hello(provider.id, current); current.helloKey = JSON.stringify(hello);
+              current.network.send(null, hello); this.notify();
+            }).catch(() => { /* Voice discovery is optional; keep advertising an empty list on failure. */ });
+          } catch { /* A host may synchronously reject discovery too. */ }
+        }
+      }
       const hello = this.hello(provider.id, session), key = JSON.stringify(hello);
       if (key !== session.helloKey) { session.helloKey = key; if (session.state.status === 'connected') session.network.send(null, hello); }
-      const target = this.voiceTarget('tts');
-      const voiceKey = target ? JSON.stringify([target.baseUrl, target.apiKey]) : '';
-      if (voiceKey !== session.voiceKey) {
-        session.voiceKey = voiceKey; session.voices = [];
-        if (target) { const current = session; void fetchVoices(target.baseUrl, target.apiKey).then(voices => {
-          if (this.sessions.get(provider.id) !== current || current.voiceKey !== voiceKey) return;
-          current.voices = voices.slice(0, 64); current.network.send(null, this.hello(provider.id, current)); this.notify();
-        }); }
-      }
     }
     this.notify();
   }
   private start(id: string, roomId: string): Session {
     const log = (entry: ProviderLogEntry) => { s.state.logs = [entry, ...s.state.logs.filter(e => e.id !== entry.id)].slice(0, this.options.maxLogEntries ?? 50); this.notify(); };
-    const network = new Network({ createNode: this.consumers.nodeScope, nodeIdStorageKey: this.consumers.nodeIdStorageKey, callbacks: {
+    const network = new Network({ createNode: this.consumers.nodeScope, nodeIdStorageKey: this.consumers.nodeIdStorageKey, nodeId: this.consumers.nodeId, callbacks: {
       onPeerConnected: nodeId => { if (!s.state.peers.some(p => p.nodeId === nodeId)) s.state.peers.push({ nodeId, connectedAt: Date.now(), isConsumer: false }); network.send(nodeId, this.hello(id, s)); this.notify(); },
       onPeerDisconnected: nodeId => { s.state.peers = s.state.peers.filter(p => p.nodeId !== nodeId); s.state.consumerCount = s.state.peers.filter(p => p.isConsumer).length; s.voice.dropPeer(nodeId); s.tunnel.dropPeer(nodeId); this.notify(); },
       onMessage: (from, msg) => {
@@ -135,5 +152,5 @@ export class RoomProviderService {
     }).catch(error => { if (this.sessions.get(id) !== s) return; network.destroy(); s.state.status = 'error'; s.state.errorMessage = error instanceof Error ? error.message : String(error); s.state.statusUpdatedAt = Date.now(); this.notify(); });
     return s;
   }
-  destroy(): void { for (const s of this.sessions.values()) s.network.destroy(); this.sessions.clear(); this.notify(); this.listeners.clear(); }
+  destroy(): void { for (const s of this.sessions.values()) { s.voiceController?.abort(); s.network.destroy(); } this.sessions.clear(); this.notify(); this.listeners.clear(); }
 }

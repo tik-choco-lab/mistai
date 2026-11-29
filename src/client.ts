@@ -78,6 +78,8 @@ export type ConsumerStatusListener = (status: ConsumerStatus) => void;
 export interface ConsumerClientOptions {
   /** Factory for the app's vendored mist node (e.g. `(id) => new MistNode(id)`). */
   createNode: (nodeId: string) => MistNodeLike;
+  /** Explicit identity, avoiding a localStorage lookup. */
+  nodeId?: string;
   /** localStorage key for the persistent node id. Defaults to "mistai:node-id". */
   nodeIdStorageKey?: string;
   /** How long to wait for an eligible provider_hello before failing a request. Defaults to 10s. */
@@ -367,6 +369,7 @@ export class ConsumerClient {
 
       const network = new Network({
         createNode: this.options.createNode,
+        nodeId: this.options.nodeId,
         nodeIdStorageKey: this.options.nodeIdStorageKey,
         callbacks: {
           onMessage: (fromId, msg) => {

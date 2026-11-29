@@ -1,5 +1,9 @@
 /* Room providers and the shared searchable model picker. */
 .model-picker-two-pane { padding: 12px; box-sizing: border-box; }
+.model-fetch-actions { display: flex; flex-wrap: wrap; gap: 8px 12px; max-height: 96px; overflow-y: auto; flex: none; font-size: 12px; }
+.model-fetch-actions > span { overflow-wrap: anywhere; }
+.model-fetch-button, .voice-fetch-button { margin: 4px 0; }
+.model-fetch-button:disabled, .voice-fetch-button:disabled { opacity: .6; cursor: default; }
 .model-picker-panes { display: grid; grid-template-columns: 200px minmax(0, 1fr); min-height: 0; flex: 1; gap: 10px; }
 .model-picker-sources { min-width: 0; overflow: auto; overscroll-behavior: contain; border-right: 1px solid var(--border); padding-right: 8px; }
 .model-picker-sources:focus, .model-picker-two-pane .model-picker-results:focus { outline: none; }
@@ -25,7 +29,6 @@
 .connection-popup .sharing-room-id-row button { white-space: nowrap; }
 .model-source:hover, .model-picker-option:hover { background: var(--primary-soft); }
 .connection-popup .model-warning { margin: 0; }
-.connection-popup .settings-tab-highlight { width: calc((100% - 8px) / 2); }
 .connection-popup .provider-card-actions { justify-content: flex-end; }
 .connection-popup .provider-card-actions .primary-button { background: var(--primary); color: var(--primary-contrast, white); border-color: var(--primary); }
 .connection-popup button { cursor: pointer; }
@@ -57,9 +60,9 @@
 .provider-room-settings { width: min(820px, 100%); max-height: calc(100dvh - min(10vh, 80px) - 20px); gap: 18px; animation: none; }
 .provider-room-settings > * { flex-shrink: 0; }
 .settings-tab-bar { position: relative; display: flex; flex-wrap: nowrap; gap: 0; padding: 4px; border: 0; background: var(--surface-2); border-radius: var(--radius-s); }
-.settings-tab-bar button { position: relative; z-index: 1; flex: 1; padding: 10px; border: 0; border-radius: var(--radius-s); color: var(--text-muted); background: transparent; cursor: pointer; }
+.settings-tab-bar button { position: relative; z-index: 1; flex: 1; min-width: 0; padding: 10px; border: 0; border-radius: var(--radius-s); color: var(--text-muted); background: transparent; cursor: pointer; }
 .settings-tab-bar button.active { color: var(--text-strong); }
-.settings-tab-highlight { position: absolute; top: 4px; bottom: 4px; left: 4px; width: calc((100% - 8px) / 3); border-radius: var(--radius-s); background: var(--surface); box-shadow: var(--shadow-1); transition: transform var(--motion-base) var(--ease-out); }
+.settings-tab-highlight { position: absolute; top: 4px; bottom: 4px; left: 4px; width: calc((100% - 8px) / var(--settings-tab-count, 3)); border-radius: var(--radius-s); background: var(--surface); box-shadow: var(--shadow-1); transition: transform var(--motion-base) var(--ease-out); }
 .provider-list { display: grid; gap: 12px; }
 .provider-card { border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); }
 .provider-card-heading { display: flex; align-items: center; gap: 10px; padding: 14px; }

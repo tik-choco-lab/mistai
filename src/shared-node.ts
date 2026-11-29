@@ -52,6 +52,12 @@ interface ScopeState {
   readonly roomJoins: Map<string, Promise<void>>;
   readonly readyRooms: Set<string>;
 }
+const scopeStates = new WeakMap<(nodeId: string) => MistNodeLike, ScopeState>();
+
+/** Internal: reuse the wire identity of an already initialized shared node. */
+export function sharedNodeScopeId(scope: (nodeId: string) => MistNodeLike): string | undefined {
+  return scopeStates.get(scope)?.realNodeId ?? undefined;
+}
 
 class SharedNodeHandle implements MistNodeLike {
   private readonly nodeId: string;
@@ -203,5 +209,7 @@ export function createSharedNodeScope(createRealNode: (nodeId: string) => MistNo
     roomJoins: new Map(),
     readyRooms: new Set(),
   };
-  return (nodeId: string) => new SharedNodeHandle(nodeId, scope, createRealNode);
+  const factory = (nodeId: string) => new SharedNodeHandle(nodeId, scope, createRealNode);
+  scopeStates.set(factory, scope);
+  return factory;
 }
