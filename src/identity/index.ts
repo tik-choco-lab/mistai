@@ -11,3 +11,16 @@ export * from "./delegation.js";
 export * from "./store.js";
 export * from "./wire.js";
 export * from "./pairing.js";
+// mistl peer auth / capabilities (mistl-did-hello-v1, mistl-cap-v1)
+export {
+  nodeIdForDid,
+  mistlCanonicalJson,
+  mistlSigningPayload,
+  signMistlMessage,
+  verifyMistlMessage,
+  isMistlDid,
+  type PeerIdentitySigner,
+  type MistlSigningIdentity,
+} from "./mistl-sign.js";
+export * from "./peer-auth.js";
+export * from "./capability.js";

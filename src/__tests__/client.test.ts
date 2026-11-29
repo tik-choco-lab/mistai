@@ -1,10 +1,10 @@
-import { describe, expect, it } from "vitest";
-import { ConsumerClient, type ConsumerStatus } from "../client.js";
+import { describe, expect, it, vi } from "vitest";
+import { ConsumerClient, type ConsumerStatus, type ConsumerClientOptions } from "../client.js";
 import { EVENT_PEER_DISCONNECTED, EVENT_RAW } from "../node.js";
-import { encode, type LlmRequestMsg, type TtsRequestMsg } from "../protocol.js";
+import { encode, type LlmRequestMsg, type TtsRequestMsg, type SttRequestMsg } from "../protocol.js";
 import { FakeMistNode, flushMicrotasks } from "./fake-node.js";
 
-function makeClient(options: { providerWaitTimeoutMs?: number; requestTimeoutMs?: number } = {}) {
+function makeClient(options: Omit<ConsumerClientOptions, "createNode"> = {}) {
   const nodes: FakeMistNode[] = [];
   const client = new ConsumerClient({
     createNode: (nodeId) => {
@@ -234,6 +234,7 @@ describe("ConsumerClient", () => {
     const sttMsg = req?.msg as { id: string; model?: string; fileName?: string };
     expect(sttMsg.model).toBe("whisper-1");
     expect(sttMsg.fileName).toBe("rec.webm");
+    expect(sttMsg).not.toHaveProperty("extra");
 
     node.emit(EVENT_RAW, "prov1", encode({ v: 1, type: "stt_response", id: sttMsg.id, text: "hello" }));
     await expect(promise).resolves.toBe("hello");
@@ -330,5 +331,119 @@ describe("ConsumerClient", () => {
     );
     const blob = await promise;
     expect(blob.type).toBe("audio/mpeg");
+  });
+
+  it("binds TTS and raw STT replies and errors to the selected sender", async () => {
+    const { client, nodes } = makeClient();
+    await client.connect("room1");
+    const node = nodes[0];
+    try {
+      node.emit(EVENT_RAW, "provider", encode({ v: 1, type: "provider_hello", services: ["tts", "stt"] }));
+      const tts = client.requestTts("room1", { text: "hello", extra: { instructions: "softly" } });
+      const extra: [string, string][] = [["response_format", "srt"], ["include[]", "a"], ["include[]", "b"]];
+      const stt = client.requestSttRaw("room1", { audio: new Blob(["sound"], { type: "audio/wav" }), fileName: "clip.wav", extra });
+      await flushMicrotasks();
+      const ttsReq = node.sentMessages().find(s => s.msg?.type === "tts_request")!.msg as TtsRequestMsg;
+      const sttReq = node.sentMessages().find(s => s.msg?.type === "stt_request")!.msg as SttRequestMsg;
+      expect(ttsReq.extra).toEqual({ instructions: "softly" });
+      expect(sttReq).toMatchObject({ extra, fileName: "clip.wav" });
+      node.emit(EVENT_RAW, "other", encode({ v: 1, type: "voice_error", id: ttsReq.id, message: "forged", code: "forbidden" }));
+      node.emit(EVENT_RAW, "other", encode({ v: 1, type: "tts_response", id: ttsReq.id, seq: 0, last: true, data: "eA==", mime: "audio/wav" }));
+      node.emit(EVENT_RAW, "other", encode({ v: 1, type: "stt_response", id: sttReq.id, text: "not selected" }));
+      node.emit(EVENT_RAW, "provider", encode({ v: 1, type: "tts_response", id: ttsReq.id, seq: 0, last: true, data: "YQ==", mime: "audio/mpeg" }));
+      node.emit(EVENT_RAW, "provider", encode({ v: 1, type: "stt_response", id: sttReq.id, text: "", raw: { seq: 0, data: "YQ==", last: false, contentType: "text/plain" } }));
+      node.emit(EVENT_RAW, "provider", encode({ v: 1, type: "stt_response", id: sttReq.id, text: "", raw: { seq: 1, data: "YmM=", last: true, contentType: "text/plain" } }));
+      expect(await (await tts).text()).toBe("a");
+      expect(await stt).toEqual({ body: new Uint8Array([97, 98, 99]), contentType: "text/plain" });
+    } finally { client.disconnect(); }
+  });
+
+  it("opts into raw STT by default and accepts a legacy text reply", async () => {
+    const { client, nodes } = makeClient();
+    await client.connect("room1");
+    try {
+      const node = nodes[0];
+      node.emit(EVENT_RAW, "legacy", encode({ v: 1, type: "provider_hello", services: ["stt"] }));
+      const promise = client.requestSttRaw("room1", { audio: new Blob(["audio"]) });
+      await flushMicrotasks();
+      const msg = node.sentMessages().find(s => s.msg?.type === "stt_request")!.msg as SttRequestMsg;
+      expect(msg.extra).toEqual([]);
+      node.emit(EVENT_RAW, "legacy", encode({ v: 1, type: "stt_response", id: msg.id, text: "legacy" }));
+      await expect(promise).resolves.toEqual({ text: "legacy" });
+    } finally { client.disconnect(); }
+  });
+
+  it("forwards the STT extra from the string API and parses raw JSON text", async () => {
+    const { client, nodes } = makeClient();
+    await client.connect("room1");
+    try {
+      const node = nodes[0];
+      node.emit(EVENT_RAW, "provider", encode({ v: 1, type: "provider_hello", services: ["stt"] }));
+      const extra: [string, string][] = [["response_format", "json"]];
+      const promise = client.requestStt("room1", { audio: new Blob(["audio"]), extra });
+      await flushMicrotasks();
+      const msg = node.sentMessages().find(s => s.msg?.type === "stt_request")!.msg as SttRequestMsg;
+      expect(msg.extra).toEqual(extra);
+      node.emit(EVENT_RAW, "provider", encode({ v: 1, type: "stt_response", id: msg.id, text: "", raw: { seq: 0, data: "eyJ0ZXh0Ijoib2sifQ==", last: true, contentType: "application/json" } }));
+      await expect(promise).resolves.toBe("ok");
+    } finally { client.disconnect(); }
+  });
+
+  it("applies the opt-in TTS text ceiling and independent voice deadlines", async () => {
+    vi.useFakeTimers();
+    const { client, nodes } = makeClient({ requestTimeoutMs: 0, maxTtsTextChars: 10000, ttsRequestTimeoutMs: 20, sttRequestTimeoutMs: 40 });
+    try {
+      await client.connect("room1");
+      const node = nodes[0];
+      node.emit(EVENT_RAW, "provider", encode({ v: 1, type: "provider_hello", services: ["tts", "stt"] }));
+      await expect(client.requestTts("room1", { text: "a".repeat(10001) })).rejects.toMatchObject({ code: "TTS_TEXT_TOO_LONG" });
+      const tts = client.requestTts("room1", { text: "😀".repeat(4097) });
+      const stt = client.requestSttRaw("room1", { audio: new Blob(["audio"]) });
+      const ttsCheck = expect(tts).rejects.toMatchObject({ code: "TTS_TIMEOUT" });
+      const sttCheck = expect(stt).rejects.toMatchObject({ code: "STT_TIMEOUT" });
+      await flushMicrotasks();
+      expect(node.sentMessages().filter(s => s.msg?.type === "tts_request")).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(20);
+      await ttsCheck;
+      await vi.advanceTimersByTimeAsync(20);
+      await sttCheck;
+    } finally { client.disconnect(); vi.useRealTimers(); }
+  });
+
+  it("rejects raw STT on peer disconnect and all pending voice requests on room teardown", async () => {
+    const { client, nodes } = makeClient();
+    await client.connect("room1");
+    const node = nodes[0];
+    try {
+      node.emit(EVENT_RAW, "stt", encode({ v: 1, type: "provider_hello", services: ["stt"] }));
+      node.emit(EVENT_RAW, "tts", encode({ v: 1, type: "provider_hello", services: ["tts"] }));
+      const raw = client.requestSttRaw("room1", { audio: new Blob(["audio"]) });
+      const speech = client.requestTts("room1", { text: "hello" });
+      const rawCheck = expect(raw).rejects.toMatchObject({ code: "PROVIDER_DISCONNECTED" });
+      const speechCheck = expect(speech).rejects.toMatchObject({ code: "PROVIDER_DISCONNECTED" });
+      await flushMicrotasks();
+      node.emit(EVENT_PEER_DISCONNECTED, "stt", null);
+      await rawCheck;
+      client.disconnect();
+      await speechCheck;
+      expect(client.status.phase).toBe("idle");
+    } finally { client.disconnect(); }
+  });
+
+  it("merges modelInfo deterministically and withdraws metadata on new hello/disconnect", async () => {
+    const { client, nodes } = makeClient();
+    await client.connect("room1");
+    const node = nodes[0];
+    try {
+      node.emit(EVENT_RAW, "z", encode({ v: 1, type: "provider_hello", models: ["m"], modelInfo: { m: { kind: "video", metered: true } } }));
+      node.emit(EVENT_RAW, "a", encode({ v: 1, type: "provider_hello", models: ["m"], modelInfo: { m: { kind: "chat" } } }));
+      expect(client.status).toMatchObject({ modelInfo: { m: { kind: "chat", metered: true } }, providers: [
+        { id: "z", modelInfo: { m: { kind: "video", metered: true } } }, { id: "a", modelInfo: { m: { kind: "chat" } } },
+      ] });
+      node.emit(EVENT_PEER_DISCONNECTED, "a", null);
+      expect(client.status).toMatchObject({ modelInfo: { m: { kind: "video", metered: true } } });
+      node.emit(EVENT_RAW, "z", encode({ v: 1, type: "provider_hello", models: ["m"] }));
+      expect(client.status).not.toHaveProperty("modelInfo");
+    } finally { client.disconnect(); }
   });
 });

@@ -122,7 +122,7 @@ describe("OaiTunnelClient <-> OaiTunnelProvider", () => {
 
     deliverToClient(clientNode, "prov1", providerSent);
     await expect(requestPromise).rejects.toMatchObject({
-      code: "REMOTE_ERROR",
+      code: "REQUEST_REJECTED",
       message: "model is not shared by this provider",
       details: { code: "request_rejected" },
     });
@@ -130,7 +130,7 @@ describe("OaiTunnelClient <-> OaiTunnelProvider", () => {
 
   it("returns unsupported_path when the resolver declines the path (returns null)", async () => {
     const { client, nodes } = makeClient();
-    const requestPromise = client.request("room1", { path: "/audio/speech", body: "{}" });
+    const requestPromise = client.request("room1", { path: "/models", method: "GET" });
     await flushMicrotasks();
 
     const clientNode = nodes[0];
@@ -145,7 +145,7 @@ describe("OaiTunnelClient <-> OaiTunnelProvider", () => {
 
     deliverToClient(clientNode, "prov1", providerSent);
     await expect(requestPromise).rejects.toMatchObject({
-      code: "REMOTE_ERROR",
+      code: "UNSUPPORTED_PATH",
       details: { code: "unsupported_path" },
     });
   });

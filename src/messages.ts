@@ -52,6 +52,46 @@ export interface MistaiMessages {
   errors: Record<MistaiErrorCode, string>;
 }
 
+// Shared by the core error formatter and the Preact locale catalogs.
+export const REMOTE_ERROR_MESSAGES = {
+  en: {
+    UNSUPPORTED_SERVICE: "This provider does not offer the requested service.",
+    MODEL_NOT_SHARED: "This provider does not share the requested model.",
+    FORBIDDEN: "Access to this provider was denied.",
+    USAGE_LIMIT_EXCEEDED: "The usage limit has been exceeded.",
+    UNSUPPORTED_PATH: "The requested API path is not supported.",
+    REQUEST_REJECTED: "The request was rejected.",
+    REQUEST_TOO_LARGE: "The request is too large.",
+  },
+  ja: {
+    UNSUPPORTED_SERVICE: "このプロバイダーは要求されたサービスを提供していません。",
+    MODEL_NOT_SHARED: "このプロバイダーは要求されたモデルを共有していません。",
+    FORBIDDEN: "このプロバイダーへのアクセスが拒否されました。",
+    USAGE_LIMIT_EXCEEDED: "利用上限を超えました。",
+    UNSUPPORTED_PATH: "要求された API パスには対応していません。",
+    REQUEST_REJECTED: "リクエストが拒否されました。",
+    REQUEST_TOO_LARGE: "リクエストが大きすぎます。",
+  },
+  "zh-CN": {
+    UNSUPPORTED_SERVICE: "此提供方未提供所请求的服务。",
+    MODEL_NOT_SHARED: "此提供方未共享所请求的模型。",
+    FORBIDDEN: "访问此提供方的请求被拒绝。",
+    USAGE_LIMIT_EXCEEDED: "已超出使用限额。",
+    UNSUPPORTED_PATH: "不支持所请求的 API 路径。",
+    REQUEST_REJECTED: "请求被拒绝。",
+    REQUEST_TOO_LARGE: "请求过大。",
+  },
+  "zh-TW": {
+    UNSUPPORTED_SERVICE: "此提供者未提供所請求的服務。",
+    MODEL_NOT_SHARED: "此提供者未分享所請求的模型。",
+    FORBIDDEN: "存取此提供者的請求遭拒。",
+    USAGE_LIMIT_EXCEEDED: "已超出使用限額。",
+    UNSUPPORTED_PATH: "不支援所請求的 API 路徑。",
+    REQUEST_REJECTED: "請求遭拒。",
+    REQUEST_TOO_LARGE: "請求過大。",
+  },
+} as const;
+
 export const MESSAGES_EN: MistaiMessages = {
   consumerPhase: {
     idle: "Not connected",
@@ -93,6 +133,7 @@ export const MESSAGES_EN: MistaiMessages = {
     NO_ROOM_ID: "LLM Network room ID is not set.",
     JOIN_FAILED: "Failed to join the room.",
     PROVIDER_NOT_FOUND: "No provider found on the LLM Network.",
+    TOOLS_UNSUPPORTED: "No tool-capable provider found on the LLM Network.",
     PROVIDER_DISCONNECTED: "Connection to the provider was lost.",
     REQUEST_TIMEOUT: "The request timed out.",
     TTS_TEXT_TOO_LONG: "The text to speak is too long.",
@@ -102,6 +143,7 @@ export const MESSAGES_EN: MistaiMessages = {
     TTS_AUDIO_TOO_LARGE: "The received audio data is too large.",
     TTS_DECODE_FAILED: "Failed to decode the audio data.",
     REMOTE_ERROR: "The provider reported an error.",
+    ...REMOTE_ERROR_MESSAGES.en,
     UPSTREAM_REQUEST_FAILED: "The LLM API request failed.",
     UPSTREAM_HTTP_ERROR: "The LLM API returned an error.",
     UPSTREAM_BAD_RESPONSE: "The LLM API returned a response with an unexpected format.",
@@ -155,6 +197,7 @@ export const MESSAGES_JA: MistaiMessages = {
     NO_ROOM_ID: "LLM Network の Room ID が設定されていません。",
     JOIN_FAILED: "Room への接続に失敗しました。",
     PROVIDER_NOT_FOUND: "プロバイダーが見つかりません。",
+    TOOLS_UNSUPPORTED: "ツール呼び出しに対応するプロバイダーが見つかりません。",
     PROVIDER_DISCONNECTED: "プロバイダーとの接続が切断されました。",
     REQUEST_TIMEOUT: "リクエストがタイムアウトしました。",
     TTS_TEXT_TOO_LONG: "読み上げるテキストが長すぎます。",
@@ -164,6 +207,7 @@ export const MESSAGES_JA: MistaiMessages = {
     TTS_AUDIO_TOO_LARGE: "受信した音声データが大きすぎます。",
     TTS_DECODE_FAILED: "音声データのデコードに失敗しました。",
     REMOTE_ERROR: "プロバイダー側でエラーが発生しました。",
+    ...REMOTE_ERROR_MESSAGES.ja,
     UPSTREAM_REQUEST_FAILED: "LLM API へのリクエストに失敗しました。",
     UPSTREAM_HTTP_ERROR: "LLM API がエラーを返しました。",
     UPSTREAM_BAD_RESPONSE: "LLM API の応答形式が不正です。",

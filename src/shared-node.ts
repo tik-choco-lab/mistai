@@ -14,7 +14,8 @@
 // per-caller handles:
 // - init() lazily creates/inits the single real node (first handle's nodeId
 //   wins; every handle in a scope should derive its id from the same storage
-//   key anyway, since they're meant to be one peer on the wire).
+//   key or DID, since they're meant to be one peer on the wire). A handle
+//   that calls requireNodeId() cannot attach to an incompatible scope.
 // - Events fan out to every live handle, filtered by the rooms that handle
 //   actually joined (the wrapper's optional 4th onEvent arg — see
 //   MistNodeLike in ./node.ts; events without a roomId, if any, are
@@ -54,6 +55,11 @@ interface ScopeState {
 }
 const scopeStates = new WeakMap<(nodeId: string) => MistNodeLike, ScopeState>();
 
+/** Internal: whether `factory` multiplexes several handles onto one wire identity. */
+export function isSharedNodeScope(factory: (nodeId: string) => MistNodeLike): boolean {
+  return scopeStates.has(factory);
+}
+
 /** Internal: reuse the wire identity of an already initialized shared node. */
 export function sharedNodeScopeId(scope: (nodeId: string) => MistNodeLike): string | undefined {
   return scopeStates.get(scope)?.realNodeId ?? undefined;
@@ -64,7 +70,8 @@ class SharedNodeHandle implements MistNodeLike {
   private readonly scope: ScopeState;
   private readonly createRealNode: (nodeId: string) => MistNodeLike;
   private readonly rooms = new Set<string>();
-  private handler: ((eventType: number, fromId: string, payload: unknown) => void) | null = null;
+  private handler: ((eventType: number, fromId: string, payload: unknown, roomId?: string) => void) | null = null;
+  private strictId = false;
 
   constructor(nodeId: string, scope: ScopeState, createRealNode: (nodeId: string) => MistNodeLike) {
     this.nodeId = nodeId;
@@ -79,6 +86,14 @@ class SharedNodeHandle implements MistNodeLike {
     this.scope.liveHandles.add(this);
   }
 
+  /** Authentication cannot use a wire identity other than the signer's DID-derived id. */
+  requireNodeId(nodeId: string): void {
+    if (nodeId !== this.nodeId || (this.scope.realNodeId !== null && this.scope.realNodeId !== nodeId)) {
+      throw new Error("shared MistNode identity differs from the required DID-derived node id");
+    }
+    this.strictId = true;
+  }
+
   private ensureRealNode(): MistNodeLike {
     const scope = this.scope;
     if (!scope.realNode) {
@@ -90,6 +105,7 @@ class SharedNodeHandle implements MistNodeLike {
         for (const handle of [...scope.liveHandles]) handle.dispatch(eventType, fromId, payload, roomId);
       });
     } else if (scope.realNodeId !== this.nodeId) {
+      if (this.strictId) throw new Error("shared MistNode identity differs from the required DID-derived node id");
       // Every handle in a scope is meant to derive its id from the same
       // storage key, so this only fires if a caller passes a divergent id —
       // it still shares the scope's wire identity (fixed at first init).
@@ -100,7 +116,7 @@ class SharedNodeHandle implements MistNodeLike {
     return scope.realNode;
   }
 
-  onEvent(handler: (eventType: number, fromId: string, payload: unknown) => void): void {
+  onEvent(handler: (eventType: number, fromId: string, payload: unknown, roomId?: string) => void): void {
     this.handler = handler;
   }
 
@@ -159,8 +175,9 @@ class SharedNodeHandle implements MistNodeLike {
     if (this.rooms.size === 0) this.scope.liveHandles.delete(this);
   }
 
-  sendMessage(toId: string | null | undefined, payload: Uint8Array, delivery?: MistDelivery): void {
-    for (const room of this.rooms) {
+  sendMessage(toId: string | null | undefined, payload: Uint8Array, delivery?: MistDelivery, roomId?: string): void {
+    for (const room of roomId === undefined ? this.rooms : [roomId]) {
+      if (!this.rooms.has(room)) continue;
       if (this.scope.readyRooms.has(room)) this.scope.realNode?.sendMessage(toId, payload, delivery, room);
       else void this.scope.roomJoins.get(room)?.then(() => {
         if (this.rooms.has(room)) this.scope.realNode?.sendMessage(toId, payload, delivery, room);
@@ -175,7 +192,7 @@ class SharedNodeHandle implements MistNodeLike {
     // without a room tag (defensive — real wrappers today always pass one)
     // are delivered to everyone.
     if (typeof roomId === "string" && roomId && !this.rooms.has(roomId)) return;
-    this.handler(eventType, fromId, payload);
+    this.handler(eventType, fromId, payload, roomId);
   }
 }
 

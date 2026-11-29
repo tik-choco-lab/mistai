@@ -52,7 +52,7 @@ export function useModelFetchStatus() {
 export function useModelCatalog() {
   const { catalog } = useLlmEnvironment();
   const { config } = useLlmConfig(); useModelFetchStatus();
-  return { providers: config.providers, modelFetchStatus: catalog.status, refreshProviderModels: catalog.refresh, revalidateProviderModels: catalog.revalidate };
+  return { providers: config.providers, getModelInfo: catalog.getModelInfo, modelFetchStatus: catalog.status, refreshProviderModels: catalog.refresh, revalidateProviderModels: catalog.revalidate };
 }
 export function useNetworkConsumerStatusWithTimestamp(room: string) {
   const { catalog } = useLlmEnvironment();

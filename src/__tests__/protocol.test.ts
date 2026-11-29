@@ -226,12 +226,13 @@ describe("protocol encode/decode", () => {
     });
   });
 
-  it("drops an empty tts_request.lang without rejecting the message", () => {
+  it("preserves an empty tts_request.lang (mistl treats any string as a hint)", () => {
     expect(decode(JSON.stringify({ v: 1, type: "tts_request", id: "t1", text: "hi", lang: "" }))).toEqual({
       v: 1,
       type: "tts_request",
       id: "t1",
       text: "hi",
+      lang: "",
     });
   });
 

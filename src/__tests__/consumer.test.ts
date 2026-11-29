@@ -48,6 +48,20 @@ describe("ConsumerService", () => {
     await expect(promise).rejects.toThrow("boom");
   });
 
+  it.each([
+    ["forbidden", "FORBIDDEN"], ["usage_limit_exceeded", "USAGE_LIMIT_EXCEEDED"],
+    ["model_not_shared", "MODEL_NOT_SHARED"], ["unsupported_service", "UNSUPPORTED_SERVICE"],
+    ["request_too_large", "REQUEST_TOO_LARGE"], ["future_code", "REMOTE_ERROR"],
+  ])("maps remote code %s to %s, retaining the wire value", async (code, publicCode) => {
+    const send = vi.fn();
+    const consumer = new ConsumerService(send);
+    const promise = consumer.request("provider", [{ role: "user", content: "hi" }]);
+    const id = send.mock.calls[0][1].id;
+    consumer.handleMessage({ v: 1, type: "llm_error", id, message: "wrong sender", code }, "other");
+    consumer.handleMessage({ v: 1, type: "llm_error", id, message: "rejected", code }, "provider");
+    await expect(promise).rejects.toMatchObject({ code: publicCode, message: "rejected", remoteCode: code, details: { code } });
+  });
+
   it("ignores messages with unknown ids", () => {
     const consumer = new ConsumerService(() => {});
     expect(() =>

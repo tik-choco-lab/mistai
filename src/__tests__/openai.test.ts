@@ -1,8 +1,33 @@
 import { describe, expect, it, vi } from "vitest";
-import { streamChatCompletion, fetchModels, fetchVoices, OPENAI_TTS_VOICES } from "../openai.js";
+import { streamChatCompletion, fetchModels, fetchVoices, OPENAI_TTS_VOICES, synthesizeVoiceUpstream, transcribeVoiceUpstream } from "../openai.js";
 
 const config = { baseUrl: "https://api.example.com/v1", apiKey: "sk-test", model: "gpt-4o" };
 const messages = [{ role: "user" as const, content: "hello" }];
+
+describe("public voice HTTP adapters", () => {
+  it("synthesizes using a resolved model and returns the actual audio MIME", async () => {
+    const fetchFn = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      expect(JSON.parse(init!.body as string)).toEqual({ input: "hello", model: "gpt-4o", voice: "alloy", response_format: "mp3", instructions: "softly" });
+      expect(init!.signal).toBeInstanceOf(AbortSignal);
+      return new Response("sound", { headers: { "content-type": "audio/wav" } });
+    });
+    const result = await synthesizeVoiceUpstream(config, "hello", "alloy", { extra: { instructions: "softly", model: "ignored" } }, fetchFn);
+    expect(result.mime).toBe("audio/wav");
+    expect(await result.blob.text()).toBe("sound");
+  });
+
+  it("returns raw transcription bytes and forwards duplicate fields in order", async () => {
+    const extra: [string, string][] = [["include[]", "a"], ["include[]", "b"]];
+    const fetchFn = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const form = init!.body as FormData;
+      expect(form.get("model")).toBe(config.model);
+      expect([...form.entries()].slice(2)).toEqual(extra);
+      return new Response("abc", { headers: { "content-type": "text/plain" } });
+    });
+    const result = await transcribeVoiceUpstream(config, new Blob(["audio"], { type: "audio/wav" }), "audio/wav", "clip.wav", extra, fetchFn);
+    expect(result).toEqual({ body: new Uint8Array([97, 98, 99]), contentType: "text/plain" });
+  });
+});
 
 function jsonResponse(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {

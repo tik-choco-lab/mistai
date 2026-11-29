@@ -32,12 +32,15 @@ export { Switch } from './Switch.js';
 
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { ConsumerClient, type ConsumerStatus } from "../client.js";
-import { Network, type MistNodeLike } from "../node.js";
-import { ProviderService, rejectLlmRequest, type LlmCallFn, type ProviderLogEntry, type SendFn } from "../provider.js";
-import { VoiceProviderService, rejectVoiceRequest, type SynthesizeFn, type TranscribeFn } from "../voice-provider.js";
-import { OAI_TUNNEL_SERVICE, type ProtocolMessage, type ProviderHelloMsg } from "../protocol.js";
+import { Network, type MistNodeLike, type PeerAuthOptions } from "../node.js";
+import { ProviderService, rejectLlmRequest, ProviderAuthorizer, ProviderUsageMeter, type ProviderAuthorizationPolicy, type LlmCallFn, type ProviderLogEntry, type SendFn } from "../provider.js";
+import { VoiceProviderService, rejectVoiceRequest, createVoiceInferenceLimiter, MAX_ADVERTISED_VOICES, type VoiceInferenceLimiter, type SynthesizeFn, type TranscribeFn } from "../voice-provider.js";
+import { TOOLS_SERVICE, type ModelInfo, type ProtocolMessage, type ProviderHelloMsg } from "../protocol.js";
+import { normalizeModelInfo } from "../llm-config.js";
+import { stableStringify } from "../identity/stableStringify.js";
 import { OaiTunnelProvider, type OaiUpstreamResolver } from "../tunnel.js";
 import { MistaiError } from "../errors.js";
+import { ROOM_OAI_SERVICES } from "../room-provider.js";
 
 /** Tracks the consumer-side LLM Network connection lifecycle for display in the UI. */
 export function useConsumerStatus(client: ConsumerClient): ConsumerStatus {
@@ -106,14 +109,23 @@ export interface UseNetworkProviderOptions {
   /** Factory for the app's vendored mist node (e.g. `(id) => new MistNode(id)`). */
   createNode: (nodeId: string) => MistNodeLike;
   nodeIdStorageKey?: string;
+  nodeId?: string;
+  peerAuth?: PeerAuthOptions;
+  authorizationPolicy?: ProviderAuthorizationPolicy;
+  usageMeter?: ProviderUsageMeter;
+  inferenceLimiter?: VoiceInferenceLimiter;
   /** Upstream chat handler; llm_request is rejected with a code:"unsupported_service" llm_error when omitted. */
   callLlm?: LlmCallFn;
+  /** Opt in to tool calling only if callLlm handles the trailing tool options. */
+  supportsTools?: boolean;
   /** Upstream TTS handler; tts_request is rejected with a code:"unsupported_service" voice_error when omitted. */
   synthesize?: SynthesizeFn;
   /** Upstream STT handler; stt_request is rejected with a code:"unsupported_service" voice_error when omitted. */
   transcribe?: TranscribeFn;
   /** Model ids advertised via provider_hello.models. */
   advertisedModels?: string[];
+  /** Metadata for the advertised models only; changes are re-broadcast live. */
+  advertisedModelInfo?: Readonly<Record<string, ModelInfo>>;
   /**
    * TTS voice names advertised via provider_hello.voices (see
    * ../protocol.js). Meaningful only when `services` ends up including
@@ -129,7 +141,7 @@ export interface UseNetworkProviderOptions {
    * Extra service names appended to provider_hello.services alongside the
    * ones derived from callLlm/synthesize/transcribe (e.g. an app-defined
    * capability marker). `'oai'` is added automatically when
-   * `resolveOaiUpstream` is provided — no need to list it here too.
+   * `resolveOaiUpstream` is provided, along with the develop OAI services.
    */
   extraServices?: string[];
   /**
@@ -159,7 +171,7 @@ export interface UseNetworkProviderResult {
 /**
  * Derives the `provider_hello.services` list from which upstream functions
  * are actually injected: "chat" for callLlm, "tts" for synthesize, "stt" for
- * transcribe. Always returns an array (possibly empty) — services is meant to
+ * transcribe, and the OAI service family for resolveOaiUpstream. Always returns an array (possibly empty) — services is meant to
  * be advertised explicitly, not omitted, so consumers never fall back to the
  * legacy chat-only default (`DEFAULT_PROVIDER_SERVICES`) for a hello that
  * actually came from this hook. Exported as a pure helper so it's unit
@@ -167,13 +179,20 @@ export interface UseNetworkProviderResult {
  */
 export function deriveHelloServices(fns: {
   callLlm?: UseNetworkProviderOptions["callLlm"];
+  supportsTools?: boolean;
+  extraServices?: string[];
   synthesize?: UseNetworkProviderOptions["synthesize"];
   transcribe?: UseNetworkProviderOptions["transcribe"];
+  resolveOaiUpstream?: UseNetworkProviderOptions["resolveOaiUpstream"];
 }): string[] {
   const services: string[] = [];
-  if (fns.callLlm) services.push("chat");
+  if (fns.callLlm) {
+    services.push("chat");
+    if (fns.supportsTools ?? fns.extraServices?.includes(TOOLS_SERVICE)) services.push(TOOLS_SERVICE);
+  }
   if (fns.synthesize) services.push("tts");
   if (fns.transcribe) services.push("stt");
+  if (fns.resolveOaiUpstream) services.push(...ROOM_OAI_SERVICES);
   return services;
 }
 
@@ -251,6 +270,8 @@ export function useNetworkProvider(options: UseNetworkProviderOptions): UseNetwo
   const providerServiceRef = useRef<ProviderService | null>(null);
   const voiceProviderServiceRef = useRef<VoiceProviderService | null>(null);
   const tunnelProviderRef = useRef<OaiTunnelProvider | null>(null);
+  const authorizerRef = useRef<ProviderAuthorizer | null>(null);
+  const usageMeter = useRef<ProviderUsageMeter>(options.usageMeter ?? new ProviderUsageMeter());
 
   const enabled = options.enabled;
   const roomId = options.roomId.trim();
@@ -262,29 +283,41 @@ export function useNetworkProvider(options: UseNetworkProviderOptions): UseNetwo
   // the same, current capability set.
   function helloMessage(): ProviderHelloMsg {
     const opts = optionsRef.current;
-    const services = [...deriveHelloServices(opts), ...(opts.extraServices ?? [])];
-    if (opts.resolveOaiUpstream && !services.includes(OAI_TUNNEL_SERVICE)) services.push(OAI_TUNNEL_SERVICE);
+    const services = [...new Set([...deriveHelloServices(opts), ...(opts.extraServices ?? []).filter(service => service !== TOOLS_SERVICE)])];
     const models = opts.advertisedModels;
     const voices = opts.advertisedVoices;
+    const modelInfo = normalizeModelInfo(opts.advertisedModelInfo, models ?? []);
     return {
       v: 1,
       type: "provider_hello",
       services,
-      ...(models && models.length > 0 ? { models } : {}),
-      ...(voices && voices.length > 0 ? { voices } : {}),
+      ...(models !== undefined ? { models } : {}),
+      ...(modelInfo ? { modelInfo } : {}),
+      ...(voices !== undefined ? { voices: voices.slice(0, MAX_ADVERTISED_VOICES) } : {}),
     };
+  }
+
+  function announce(network: Network, auth: ProviderAuthorizer, peers: Iterable<string>, peer?: string) {
+    if (!auth.restrictedDiscovery) { network.send(peer ?? null, helloMessage()); return; }
+    for (const id of peer === undefined ? peers : [peer]) void auth.canDiscover(id).then(allowed => {
+      if (allowed && networkRef.current === network) network.send(id, helloMessage());
+    });
   }
 
   useEffect(() => {
     if (!enabled || !roomId) {
+      tunnelProviderRef.current?.destroy();
       networkRef.current?.destroy();
       networkRef.current = null;
       providerServiceRef.current = null;
       voiceProviderServiceRef.current = null;
       tunnelProviderRef.current = null;
+      authorizerRef.current?.destroy();
+      authorizerRef.current = null;
       updateStatus("idle");
       setErrorMessage(null);
       setPeers([]);
+      setOwnNodeId(null);
       return;
     }
 
@@ -296,8 +329,9 @@ export function useNetworkProvider(options: UseNetworkProviderOptions): UseNetwo
 
     const cap = optionsRef.current.maxLogEntries ?? 50;
     const pushLog = (entry: ProviderLogEntry): void => {
+      if (cancelled) return;
       setLogs((current) => {
-        const withoutEntry = current.filter((logEntry) => logEntry.id !== entry.id);
+        const withoutEntry = current.filter((logEntry) => logEntry.id !== entry.id || logEntry.fromId !== entry.fromId);
         return [entry, ...withoutEntry].slice(0, cap);
       });
     };
@@ -305,119 +339,159 @@ export function useNetworkProvider(options: UseNetworkProviderOptions): UseNetwo
     // Track acknowledgements synchronously: multiple hellos can arrive before
     // Preact renders the updated peer state. This set belongs to this session.
     const consumers = new Set<string>();
+    const connected = new Set<string>();
     const sendToNetwork: SendFn = (toId, msg) => network.send(toId, msg);
+    const inferenceLimiter = optionsRef.current.inferenceLimiter ?? createVoiceInferenceLimiter();
 
+    const peerAuth = optionsRef.current.peerAuth;
+    const discoverAuthenticated = (peer: string) => {
+      if (cancelled) return;
+      connected.add(peer);
+      announce(network, authorizer, connected, peer);
+    };
     const network = new Network({
       createNode: (nodeId) => optionsRef.current.createNode(nodeId),
       nodeIdStorageKey: optionsRef.current.nodeIdStorageKey,
+      nodeId: optionsRef.current.nodeId,
+      peerAuth: peerAuth && {
+        ...peerAuth,
+        onVerifiedChange: change => { if (change.did) discoverAuthenticated(change.node); optionsRef.current.peerAuth?.onVerifiedChange?.(change); },
+        onCapabilityPresented: (peer, cap) => { discoverAuthenticated(peer); optionsRef.current.peerAuth?.onCapabilityPresented?.(peer, cap); },
+      },
       callbacks: {
         onPeerConnected: (peerId) => {
+          connected.add(peerId);
           setPeers((current) =>
             current.some((peer) => peer.nodeId === peerId)
               ? current
               : [...current, { nodeId: peerId, connectedAt: Date.now(), isConsumer: false }],
           );
           // A newly connected peer might be a consumer looking for us — announce ourselves.
-          network.send(peerId, helloMessage());
+          announce(network, authorizer, connected, peerId);
         },
         onPeerDisconnected: (peerId) => {
           consumers.delete(peerId);
+          connected.delete(peerId);
+          authorizer.dropPeer(peerId);
           setPeers((current) => current.filter((peer) => peer.nodeId !== peerId));
           voiceProviderServiceRef.current?.dropPeer(peerId);
           tunnelProviderRef.current?.dropPeer(peerId);
         },
         onMessage: (fromId, msg) => {
+          if ((msg.type === "oai_request" || msg.type === "stt_request") && !authorizer.mayBuffer(fromId)) {
+            if (msg.seq === 0) sendToNetwork(fromId, { v: 1, type: msg.type === "oai_request" ? "oai_error" : "voice_error", id: msg.id, message: "Access denied", code: "forbidden" });
+            return;
+          }
           // oai_* tunnel messages (OpenAI-compatible HTTP-over-P2P) are fully
           // owned by the tunnel provider when one is configured; everything
           // else below is routed as usual. Consulting it first means a
           // provider that only sets resolveOaiUpstream never has to touch
           // routeProviderRequest at all.
-          if (tunnelProviderRef.current?.handleMessage(fromId, msg)) return;
-          if (msg.type === "consumer_hello") {
-            const firstHello = !consumers.has(fromId);
-            consumers.add(fromId);
-            setPeers((current) => {
-              const existing = current.find((peer) => peer.nodeId === fromId);
-              if (existing) {
-                return current.map((peer) => (peer.nodeId === fromId ? { ...peer, isConsumer: true } : peer));
-              }
-              return [...current, { nodeId: fromId, connectedAt: Date.now(), isConsumer: true }];
-            });
-            if (firstHello) network.send(fromId, helloMessage());
+          if (msg.type === "oai_request") {
+            if (optionsRef.current.resolveOaiUpstream) tunnelProvider.handleMessage(fromId, msg);
+            else if (msg.seq === 0) sendToNetwork(fromId, { v: 1, type: "oai_error", id: msg.id, message: "this provider does not support oai", code: "unsupported_service" });
             return;
           }
+          if (msg.type === "consumer_hello") {
+            const mark = () => {
+              if (cancelled) return;
+              connected.add(fromId);
+              const firstHello = !consumers.has(fromId);
+              consumers.add(fromId);
+              setPeers((current) => {
+                const existing = current.find((peer) => peer.nodeId === fromId);
+                if (existing) {
+                  return current.map((peer) => (peer.nodeId === fromId ? { ...peer, isConsumer: true } : peer));
+                }
+                return [...current, { nodeId: fromId, connectedAt: Date.now(), isConsumer: true }];
+              });
+              if (firstHello) network.send(fromId, helloMessage());
+            };
+            if (authorizer.restrictedDiscovery) void authorizer.canDiscover(fromId).then(allowed => { if (allowed) mark(); }); else mark();
+            return;
+          }
+          const voiceAvailable = msg.type === "tts_request" ? optionsRef.current.synthesize : optionsRef.current.transcribe;
           routeProviderRequest(fromId, msg, {
-            providerService: providerServiceRef.current,
-            voiceProviderService: voiceProviderServiceRef.current,
+            providerService: optionsRef.current.callLlm ? providerService : null,
+            voiceProviderService: voiceAvailable ? voiceProviderService : null,
             send: sendToNetwork,
           });
         },
       },
     });
 
-    const callLlm = optionsRef.current.callLlm;
-    const providerService = callLlm
-      ? new ProviderService(
+    const authorizer = new ProviderAuthorizer(network, () => optionsRef.current.authorizationPolicy, usageMeter.current);
+    const providerService = new ProviderService(
           sendToNetwork,
-          (messages, model, onDelta, reasoningEffort) => {
+          (messages, model, onDelta, reasoningEffort, toolOptions) => {
             const fn = optionsRef.current.callLlm;
             if (!fn) throw new MistaiError("ENDPOINT_NOT_CONFIGURED", "This provider has no LLM endpoint configured.");
-            return fn(messages, model, onDelta, reasoningEffort);
+            return toolOptions === undefined
+              ? fn(messages, model, onDelta, reasoningEffort)
+              : fn(messages, model, onDelta, reasoningEffort, toolOptions);
           },
-          { onRequestLog: pushLog, maxLogEntries: cap },
-        )
-      : null;
+          { onRequestLog: pushLog, maxLogEntries: cap, inferenceLimiter, supportsTools: () => deriveHelloServices(optionsRef.current).includes(TOOLS_SERVICE),
+            authorize: from => optionsRef.current.authorizationPolicy || optionsRef.current.peerAuth ? authorizer.authorize(from) : undefined },
+        );
 
-    const hasVoice = Boolean(optionsRef.current.synthesize || optionsRef.current.transcribe);
-    const voiceProviderService = hasVoice
-      ? new VoiceProviderService(
+    const voiceProviderService = new VoiceProviderService(
           sendToNetwork,
           async (text, model, voice, lang, options) => {
             const fn = optionsRef.current.synthesize;
             if (!fn) throw new MistaiError("ENDPOINT_NOT_CONFIGURED", "This provider has no TTS endpoint configured.");
             return fn(text, model, voice, lang, options);
           },
-          async (audio, mime, model, fileName) => {
+          async (audio, mime, model, fileName, extra) => {
             const fn = optionsRef.current.transcribe;
             if (!fn) throw new MistaiError("ENDPOINT_NOT_CONFIGURED", "This provider has no STT endpoint configured.");
-            return fn(audio, mime, model, fileName);
+            return extra === undefined ? fn(audio, mime, model, fileName) : fn(audio, mime, model, fileName, extra);
           },
-          { onRequestLog: pushLog },
-        )
-      : null;
+          { onRequestLog: pushLog, inferenceLimiter,
+            authorize: from => optionsRef.current.authorizationPolicy || optionsRef.current.peerAuth ? authorizer.authorize(from) : undefined },
+        );
 
-    const resolveOaiUpstream = optionsRef.current.resolveOaiUpstream;
-    const tunnelProvider = resolveOaiUpstream ? new OaiTunnelProvider(sendToNetwork, resolveOaiUpstream) : null;
+    const tunnelProvider = new OaiTunnelProvider(sendToNetwork, (path, body, context) => optionsRef.current.resolveOaiUpstream?.(path, body, context) ?? null, {
+      inferenceLimiter,
+      authorize: context => optionsRef.current.authorizationPolicy || optionsRef.current.peerAuth ? authorizer.authorizeOai(context) : undefined,
+    });
 
     networkRef.current = network;
     providerServiceRef.current = providerService;
     voiceProviderServiceRef.current = voiceProviderService;
     tunnelProviderRef.current = tunnelProvider;
-    setOwnNodeId(network.id);
+    authorizerRef.current = authorizer;
+    setOwnNodeId(network.id || null);
 
     network
       .join(roomId)
       .then(() => {
         if (cancelled) return;
+        setOwnNodeId(network.id);
         updateStatus("connected");
         // Announce presence to anyone already in the room.
-        network.send(null, helloMessage());
+        announce(network, authorizer, connected);
       })
       .catch((err) => {
         if (cancelled) return;
+        authorizer.destroy();
+        tunnelProvider.destroy();
+        network.destroy();
         updateStatus("error");
         setErrorMessage(err instanceof Error ? err.message : String(err));
       });
 
     return () => {
       cancelled = true;
+      authorizer.destroy();
+      tunnelProvider.destroy();
       network.destroy();
       if (networkRef.current === network) networkRef.current = null;
       if (providerServiceRef.current === providerService) providerServiceRef.current = null;
       if (voiceProviderServiceRef.current === voiceProviderService) voiceProviderServiceRef.current = null;
       if (tunnelProviderRef.current === tunnelProvider) tunnelProviderRef.current = null;
+      if (authorizerRef.current === authorizer) authorizerRef.current = null;
     };
-  }, [enabled, roomId]);
+  }, [enabled, roomId, options.nodeId, options.nodeIdStorageKey, options.peerAuth?.identity.did]);
 
   // Re-broadcast provider_hello, without leaving the room, whenever what it
   // would announce (services + extraServices + oai + advertised models)
@@ -429,14 +503,13 @@ export function useNetworkProvider(options: UseNetworkProviderOptions): UseNetwo
   // ConsumerClient's onMessage -> emitTableStatus), so the re-broadcast alone
   // is enough to close the loop. Joining/connecting sessions are skipped:
   // their own join broadcast reads the latest options from the ref anyway.
-  const oaiService = options.resolveOaiUpstream ? OAI_TUNNEL_SERVICE : "";
-  const helloKey = `${deriveHelloServices(options).join(",")}|${(options.extraServices ?? []).join(",")}|${oaiService}|${(options.advertisedModels ?? []).join("\n")}|${(options.advertisedVoices ?? []).join("\n")}`;
+  const helloKey = stableStringify([deriveHelloServices(options), options.extraServices ?? [], options.advertisedModels ?? null, options.advertisedVoices ?? null, normalizeModelInfo(options.advertisedModelInfo, options.advertisedModels ?? []) ?? {}, options.authorizationPolicy ?? null]);
   const helloKeyRef = useRef(helloKey);
   useEffect(() => {
     if (helloKeyRef.current === helloKey) return;
     helloKeyRef.current = helloKey;
     if (status !== "connected") return;
-    networkRef.current?.send(null, helloMessage());
+    if (networkRef.current && authorizerRef.current) announce(networkRef.current, authorizerRef.current, peers.map(p => p.nodeId));
   }, [helloKey, status]);
 
   return {

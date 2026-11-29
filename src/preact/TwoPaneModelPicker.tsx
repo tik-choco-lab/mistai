@@ -4,11 +4,11 @@ import type { JSX } from 'preact'
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'preact/hooks'
 import { useSettingsI18n } from './i18n.js'
 import type { LlmProviderV1, ModelRefV1 } from '../llm-config.js'
-import { isNetworkProviderBaseUrl, NETWORK_VOICE_AUTO_MODEL } from '../llm-config.js'
+import { isNetworkProviderBaseUrl, isChatModel, NETWORK_VOICE_AUTO_MODEL } from '../llm-config.js'
 import { useLlmEnvironment } from './environment.js'
 import { ModelRefreshButton } from './ModelFetchState.js'
 import { useModelFetchStatus } from './hooks.js'
-import { matchesModelQuery, modelKey, sameModel, useLiveModels } from './ModelPicker.js'
+import { matchesModelQuery, modelKey, sameModel, useLiveModels, pickerModelInfo, MeteredBadge } from './ModelPicker.js'
 import { motionOptions, reducedMotion, usePopoverMotion } from './SettingsMotion.js'
 
 type Props = { providers: LlmProviderV1[]; value?: ModelRefV1; inheritedValue?: ModelRefV1; recent: ModelRefV1[]; onChange: (ref?: ModelRefV1) => void; label: string; name?: string; clearLabel?: string; voice?: boolean }
@@ -37,6 +37,8 @@ export function TwoPaneModelPicker({ providers, value, inheritedValue, recent, o
   const assigned = value ?? inheritedValue
   const provider = providers.find(p => p.id === assigned?.providerId)
   const searching = !!query.trim()
+  const infoFor = (p: LlmProviderV1, model: string) => pickerModelInfo(p, model, statuses[p.id])
+  const selectable = (p: LlmProviderV1, model: string) => voice || (model !== NETWORK_VOICE_AUTO_MODEL && isChatModel(infoFor(p, model)))
   const describe = (ref: ModelRefV1) => ref.model === NETWORK_VOICE_AUTO_MODEL ? t('models-auto', { provider: providers.find(p => p.id === ref.providerId)?.label ?? ref.providerId }) : ref.model
   function entry(ref: ModelRefV1, p: LlmProviderV1): Entry {
     const room = isNetworkProviderBaseUrl(p.baseUrl)
@@ -48,7 +50,7 @@ export function TwoPaneModelPicker({ providers, value, inheritedValue, recent, o
   const seen = new Set<string>()
   for (const ref of [...(assigned ? [assigned] : []), ...recent]) {
     const p = enabled.find(p => p.id === ref.providerId)
-    if (!p || (!voice && ref.model === NETWORK_VOICE_AUTO_MODEL) || seen.has(modelKey(ref))) continue
+    if (!p || !selectable(p, ref.model) || seen.has(modelKey(ref))) continue
     seen.add(modelKey(ref)); recents.push(entry(ref, p))
     if (recents.length === 8) break
   }
@@ -56,7 +58,7 @@ export function TwoPaneModelPicker({ providers, value, inheritedValue, recent, o
     const room = isNetworkProviderBaseUrl(p.baseUrl)
     const status = statuses[p.id]
     const live = status?.phase === 'connected' ? status.models ?? [] : []
-    const models = [...new Set([...(voice && room ? [NETWORK_VOICE_AUTO_MODEL] : []), ...live, ...(p.models ?? []), ...recents.filter(e => e.provider.id === p.id).map(e => e.ref.model)])].filter(m => m !== NETWORK_VOICE_AUTO_MODEL || (voice && room))
+    const models = [...new Set([...(voice && room ? [NETWORK_VOICE_AUTO_MODEL] : []), ...live, ...(p.models ?? []), ...recents.filter(e => e.provider.id === p.id).map(e => e.ref.model)])].filter(m => (m !== NETWORK_VOICE_AUTO_MODEL || (voice && room)) && selectable(p, m))
     models.sort((a, b) => Number(b === NETWORK_VOICE_AUTO_MODEL) - Number(a === NETWORK_VOICE_AUTO_MODEL) || Number(sameModel(assigned, { providerId: p.id, model: b })) - Number(sameModel(assigned, { providerId: p.id, model: a })) || a.localeCompare(b))
     const matches = models.filter(model => matchesModelQuery({ providerId: p.id, model }, p, query)).map(model => entry({ providerId: p.id, model }, p))
     const fetch = catalog.status(p)
@@ -146,7 +148,7 @@ export function TwoPaneModelPicker({ providers, value, inheritedValue, recent, o
   const warning = assigned && (!provider ? t('models-missing') : provider.enabled === false ? t('models-disabled') : '')
   const shown = assigned ? `${!value ? `${clearLabel} · ` : ''}${describe(assigned)} · ${provider?.label ?? assigned.providerId}` : clearLabel ?? t('models-empty')
   return <div class="model-picker">
-    <button ref={trigger} type="button" class="model-picker-trigger" data-picker-name={name} aria-label={label} aria-haspopup="dialog" aria-expanded={open} title={shown} onKeyDown={keyboard} onClick={() => open ? close() : show()}><span class="model-trigger-text">{assigned ? `${!value ? `${clearLabel} · ` : ''}${describe(assigned)}` : shown}</span>{assigned && <span class="model-trigger-provider">· {provider?.label ?? assigned.providerId}</span>}<ChevronDown size={16} class="picker-chevron" /></button>
+    <button ref={trigger} type="button" class="model-picker-trigger" data-picker-name={name} aria-label={label} aria-haspopup="dialog" aria-expanded={open} title={shown} onKeyDown={keyboard} onClick={() => open ? close() : show()}><span class="model-trigger-text">{assigned ? `${!value ? `${clearLabel} · ` : ''}${describe(assigned)}` : shown}</span>{assigned && <span class="model-trigger-provider">· {provider?.label ?? assigned.providerId}</span>}{assigned && provider && <MeteredBadge info={infoFor(provider, assigned.model)} />}<ChevronDown size={16} class="picker-chevron" /></button>
     {warning && <p class="model-warning" role="status">{warning}</p>}
     {present && createPortal(<div ref={menu} class="mistai-surface model-picker-menu model-picker-overlay model-picker-two-pane" role="dialog" aria-label={label} inert={!open} data-placement={position.up ? 'up' : 'down'} style={{ top: position.top, left: position.left, width: position.width, height: position.height, transform: position.up ? 'translateY(-100%)' : undefined }} onKeyDown={keyboard}>
       <input ref={input} aria-label={t('models-search')} placeholder={t('models-search')} value={query} onFocus={() => setActive('search', 0)} onInput={e => { const next = e.currentTarget.value; if (!query.trim() || !next.trim()) setNarrow(''); setQuery(next); setActive('search', 0) }} />
@@ -159,7 +161,7 @@ export function TwoPaneModelPicker({ providers, value, inheritedValue, recent, o
         </div>
         <div ref={right} class="model-picker-results" id={`models-${id}`} role="listbox" aria-label={t('models-list')} tabIndex={-1} onFocus={event => { if (event.target === event.currentTarget && cursor.current.pane !== 'right') setActive('right', 0) }} aria-activedescendant={active.pane === 'right' && entries.length ? `model-${id}-${active.index}` : undefined}>
           {entries.map((e, i) => <div key={modelKey(e.ref)}>{searching && entries[i - 1]?.provider.id !== e.provider.id && <div class="model-picker-group">{e.provider.label} · {isNetworkProviderBaseUrl(e.provider.baseUrl) ? t('connection-room') : 'HTTP'}</div>}<button type="button" tabIndex={-1} id={`model-${id}-${i}`} role="option" aria-selected={sameModel(assigned, e.ref)} data-provider-id={e.provider.id} data-model={e.ref.model} data-active={active.pane === 'right' && active.index === i} class={`model-picker-option ${e.dim ? 'cached' : ''}`} onClick={() => { onChange(e.ref); close() }}>
-            <span class="model-check">{sameModel(assigned, e.ref) && <Check size={14} />}</span><span class="model-option-text">{e.text}{!searching && source === 'recent' && <small class="model-row-provider">{e.provider.label}</small>}</span>{searching && recent.some(ref => sameModel(ref, e.ref)) && <span class="model-recent-mark">{t('models-recent')}</span>}
+            <span class="model-check">{sameModel(assigned, e.ref) && <Check size={14} />}</span><span class="model-option-text">{e.text}{!searching && source === 'recent' && <small class="model-row-provider">{e.provider.label}</small>}</span><MeteredBadge info={infoFor(e.provider, e.ref.model)} />{searching && recent.some(ref => sameModel(ref, e.ref)) && <span class="model-recent-mark">{t('models-recent')}</span>}
           </button></div>)}
           {!entries.length && <p class="hint">{t('models-empty')}</p>}
         </div>

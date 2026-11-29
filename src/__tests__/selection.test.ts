@@ -11,7 +11,7 @@ import { EVENT_PEER_DISCONNECTED, EVENT_RAW } from "../node.js";
 import { ERROR_CODE_UNSUPPORTED_SERVICE, encode, type LlmRequestMsg } from "../protocol.js";
 import { FakeMistNode, flushMicrotasks } from "./fake-node.js";
 
-function makeClient(options: { providerWaitTimeoutMs?: number; requestTimeoutMs?: number } = {}) {
+function makeClient(options: { providerWaitTimeoutMs?: number; requestTimeoutMs?: number; retry?: boolean } = {}) {
   const nodes: FakeMistNode[] = [];
   const client = new ConsumerClient({
     createNode: (nodeId) => {
@@ -54,6 +54,16 @@ describe("selectProvider (pure matching algorithm)", () => {
       ["B", { models: ["m3"], services: ["chat"] }],
     ]);
     expect(selectProvider(providers, "chat", "m1")).toEqual({ providerId: "A", model: "m1" });
+  });
+
+  it("returns only the selected provider's advertised metadata", () => {
+    const modelInfo = { m: { kind: "chat", metered: true } };
+    const providers = new Map([
+      ["A", { models: ["m"], services: ["chat"], modelInfo }],
+      ["B", { models: ["other"], services: ["chat"] }],
+    ]);
+    expect(selectProvider(providers, "chat", "m")).toEqual({ providerId: "A", model: "m", modelInfo });
+    expect(selectProvider(providers, "chat", "other")).toEqual({ providerId: "B", model: "other" });
   });
 
   it("branch 2: omits the model for a provider that never advertised a models list", () => {
@@ -330,6 +340,16 @@ describe("isFailoverEligible (exported retry policy)", () => {
     expect(isFailoverEligible(new Error("plain"))).toBe(false);
     expect(isFailoverEligible(undefined)).toBe(false);
   });
+
+  it.each(["forbidden", "usage_limit_exceeded", "unsupported_path", "request_rejected", "request_too_large", "future_code"])("does not fail over for remote %s (new or legacy representation)", code => {
+    expect(isFailoverEligible(MistaiError.fromRemote("rejected", code))).toBe(false);
+    expect(isFailoverEligible(new MistaiError("REMOTE_ERROR", "rejected", { code }))).toBe(false);
+  });
+
+  it.each(["unsupported_service", "model_not_shared"])("allows a provider-scoped rejection %s", code => {
+    expect(isFailoverEligible(MistaiError.fromRemote("rejected", code))).toBe(true);
+    expect(isFailoverEligible(new MistaiError("REMOTE_ERROR", "rejected", { code }))).toBe(true);
+  });
 });
 
 describe("ConsumerClient failover", () => {
@@ -337,9 +357,37 @@ describe("ConsumerClient failover", () => {
     vi.restoreAllMocks();
   });
 
+  // mistl develop src/ai/consumer.rs:917-925: no automatic failover.
+  it("does not resend by default when the selected provider disconnects", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    const { client, nodes } = makeClient();
+    await client.connect("room1");
+    const node = nodes[0];
+    node.emit(EVENT_RAW, "A", encode({ v: 1, type: "provider_hello", services: ["chat"] }));
+    node.emit(EVENT_RAW, "B", encode({ v: 1, type: "provider_hello", services: ["chat"] }));
+    const promise = client.requestChat("room1", [{ role: "user", content: "hi" }]);
+    await flushMicrotasks();
+    node.emit(EVENT_PEER_DISCONNECTED, "A", null);
+    await expect(promise).rejects.toMatchObject({ code: "PROVIDER_DISCONNECTED" });
+    expect(chatRequests(node)).toHaveLength(1);
+  });
+
+  it("never resends a metered model, even with retry enabled", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    const { client, nodes } = makeClient({ retry: true });
+    await client.connect("room1");
+    const node = nodes[0];
+    for (const id of ["A", "B"]) node.emit(EVENT_RAW, id, encode({ v: 1, type: "provider_hello", services: ["chat"], models: ["paid"], modelInfo: { paid: { kind: "chat", metered: true } } }));
+    const promise = client.requestChat("room1", [{ role: "user", content: "hi" }], { model: "paid" });
+    await flushMicrotasks();
+    node.emit(EVENT_PEER_DISCONNECTED, "A", null);
+    await expect(promise).rejects.toMatchObject({ code: "PROVIDER_DISCONNECTED" });
+    expect(chatRequests(node)).toHaveLength(1);
+  });
+
   it("retries once on a different provider when the selected one disconnects, then succeeds", async () => {
     vi.spyOn(Math, "random").mockReturnValue(0); // deterministic: always pick the first eligible entry
-    const { client, nodes } = makeClient();
+    const { client, nodes } = makeClient({ retry: true });
     await client.connect("room1");
     const node = nodes[0];
     node.emit(EVENT_RAW, "A", encode({ v: 1, type: "provider_hello", services: ["chat"] }));
@@ -365,7 +413,7 @@ describe("ConsumerClient failover", () => {
 
   it("retries once on request timeout, then succeeds against the other provider", async () => {
     vi.spyOn(Math, "random").mockReturnValue(0);
-    const { client, nodes } = makeClient({ requestTimeoutMs: 30 });
+    const { client, nodes } = makeClient({ requestTimeoutMs: 30, retry: true });
     await client.connect("room1");
     const node = nodes[0];
     node.emit(EVENT_RAW, "A", encode({ v: 1, type: "provider_hello", services: ["chat"] }));
@@ -390,7 +438,7 @@ describe("ConsumerClient failover", () => {
 
   it("retries once on an unsupported_service error, then succeeds against the other provider", async () => {
     vi.spyOn(Math, "random").mockReturnValue(0);
-    const { client, nodes } = makeClient();
+    const { client, nodes } = makeClient({ retry: true });
     await client.connect("room1");
     const node = nodes[0];
     node.emit(EVENT_RAW, "A", encode({ v: 1, type: "provider_hello", services: ["chat"] }));
@@ -418,7 +466,7 @@ describe("ConsumerClient failover", () => {
 
   it("does not retry on a plain upstream error (REMOTE_ERROR without unsupported_service)", async () => {
     vi.spyOn(Math, "random").mockReturnValue(0);
-    const { client, nodes } = makeClient();
+    const { client, nodes } = makeClient({ retry: true });
     await client.connect("room1");
     const node = nodes[0];
     node.emit(EVENT_RAW, "A", encode({ v: 1, type: "provider_hello", services: ["chat"] }));
@@ -433,9 +481,47 @@ describe("ConsumerClient failover", () => {
     expect(chatRequests(node)).toHaveLength(1); // no retry was sent
   });
 
+  it.each(["forbidden", "usage_limit_exceeded"])("does not retry chat or voice on %s", async code => {
+    const { client, nodes } = makeClient({ retry: true });
+    await client.connect("room1");
+    const node = nodes[0];
+    try {
+      for (const from of ["A", "B"]) node.emit(EVENT_RAW, from, encode({ v: 1, type: "provider_hello", services: ["chat", "tts", "stt"] }));
+      const chat = client.requestChat("room1", [{ role: "user", content: "hello" }]);
+      const voice = client.requestSttRaw("room1", { audio: new Blob(["audio"]) });
+      await flushMicrotasks();
+      const [req] = chatRequests(node);
+      const stt = node.sentMessages().find(s => s.msg?.type === "stt_request")!;
+      node.emit(EVENT_RAW, req.toId!, encode({ v: 1, type: "llm_error", id: req.msg.id, message: "denied", code }));
+      node.emit(EVENT_RAW, stt.toId!, encode({ v: 1, type: "voice_error", id: (stt.msg as { id: string }).id, message: "denied", code }));
+      const expected = { code: code.toUpperCase(), remoteCode: code, details: { code } };
+      await expect(chat).rejects.toMatchObject(expected);
+      await expect(voice).rejects.toMatchObject(expected);
+      expect(chatRequests(node)).toHaveLength(1);
+      expect(node.sentMessages().filter(s => s.msg?.type === "stt_request")).toHaveLength(1);
+    } finally { client.disconnect(); }
+  });
+
+  it("does not replace an explicitly rejected model with a legacy provider's default", async () => {
+    const { client, nodes } = makeClient({ retry: true });
+    await client.connect("room1");
+    const node = nodes[0];
+    try {
+      node.emit(EVENT_RAW, "A", encode({ v: 1, type: "provider_hello", models: ["m"] }));
+      node.emit(EVENT_RAW, "legacy", encode({ v: 1, type: "provider_hello" }));
+      const chat = client.requestChat("room1", [{ role: "user", content: "hi" }], { model: "m" });
+      await flushMicrotasks();
+      const req = chatRequests(node)[0];
+      expect(req.toId).toBe("A");
+      node.emit(EVENT_RAW, "A", encode({ v: 1, type: "llm_error", id: req.msg.id, message: "not shared", code: "model_not_shared" }));
+      await expect(chat).rejects.toMatchObject({ code: "MODEL_NOT_SHARED" });
+      expect(chatRequests(node)).toHaveLength(1);
+    } finally { client.disconnect(); }
+  });
+
   it("does not retry once streaming has started (a chunk already reached the caller)", async () => {
     vi.spyOn(Math, "random").mockReturnValue(0);
-    const { client, nodes } = makeClient();
+    const { client, nodes } = makeClient({ retry: true });
     await client.connect("room1");
     const node = nodes[0];
     node.emit(EVENT_RAW, "A", encode({ v: 1, type: "provider_hello", services: ["chat"] }));
@@ -457,7 +543,7 @@ describe("ConsumerClient failover", () => {
   });
 
   it("throws the original error when no other eligible provider exists to fail over to", async () => {
-    const { client, nodes } = makeClient();
+    const { client, nodes } = makeClient({ retry: true });
     await client.connect("room1");
     const node = nodes[0];
     node.emit(EVENT_RAW, "A", encode({ v: 1, type: "provider_hello", services: ["chat"] }));

@@ -8,6 +8,10 @@ import {
 } from "../node.js";
 import { encode, type ProtocolMessage } from "../protocol.js";
 import { FakeMistNode, SlowInitFakeMistNode } from "./fake-node.js";
+import { createDidIdentity } from "../identity/didKey.js";
+import { nodeIdForDid } from "../identity/mistl-sign.js";
+import { createDidHello, verifyDidHello } from "../identity/peer-auth.js";
+import { issueCapability, encodeCapabilityPresent, encodeCapabilityDeliver, verifyCapabilityRevoke } from "../identity/capability.js";
 
 describe("Network", () => {
   it("exposes the injected nodeId and current room", async () => {
@@ -114,5 +118,132 @@ describe("Network", () => {
 
     node.emit(EVENT_RAW, "peer1", encode({ v: 1, type: "provider_hello" }));
     expect(onMessage).not.toHaveBeenCalled();
+  });
+});
+
+describe("Network DID transport", () => {
+  const decodeRaw = (payload: Uint8Array) => JSON.parse(new TextDecoder().decode(payload));
+
+  it("derives the node id before transport creation and sends the initial signed hello", async () => {
+    const identity = await createDidIdentity();
+    const expected = await nodeIdForDid(identity.did);
+    const createNode = vi.fn((id: string) => new FakeMistNode(id));
+    const network = new Network({ createNode, peerAuth: { identity } });
+    try {
+      expect(await network.resolveId()).toBe(expected);
+      await network.join("room");
+      expect(createNode).toHaveBeenCalledWith(expected);
+      expect(network.id).toBe(expected);
+      const node = createNode.mock.results[0].value;
+      expect(node.sent).toHaveLength(1);
+      const { toId, payload, delivery, roomId } = node.sent[0];
+      expect({ toId, delivery, roomId }).toEqual({ toId: null, delivery: DELIVERY_RELIABLE, roomId: "room" });
+      expect(await verifyDidHello(payload, { room: "room", fromNode: expected, now: Date.now() })).toBe(true);
+    } finally { network.destroy(); }
+  });
+
+  it("rejects an inconsistent explicit nodeId without initializing the transport", async () => {
+    const identity = await createDidIdentity();
+    const createNode = vi.fn((id: string) => new FakeMistNode(id));
+    const network = new Network({ createNode, nodeId: "legacy-id", peerAuth: { identity } });
+    await expect(network.join("room")).rejects.toThrow("DID-derived");
+    expect(createNode).not.toHaveBeenCalled();
+    network.destroy();
+  });
+
+  it("consumes authentication messages and preserves ordered legacy protocol callbacks", async () => {
+    const [provider, holder] = await Promise.all([createDidIdentity(), createDidIdentity()]);
+    const holderNode = await nodeIdForDid(holder.did);
+    const now = Date.now();
+    const cap = await issueCapability({ identity: provider, aud: holder.did, nbf: now, exp: now + 60_000 });
+    const hello = await createDidHello({ identity: holder, room: "room", node: holderNode, re: true, now });
+    const onVerifiedChange = vi.fn();
+    const onCapabilityPresented = vi.fn();
+    let network!: Network;
+    const observed: unknown[] = [];
+    const onMessage = vi.fn((peer: string) => {
+      observed.push({ did: network.verifiedDid(peer), grants: network.presentedCapabilities(peer) });
+    });
+    const node = new FakeMistNode(await nodeIdForDid(provider.did));
+    network = new Network({ createNode: () => node, peerAuth: { identity: provider, onVerifiedChange, onCapabilityPresented }, callbacks: { onMessage } });
+    try {
+      await network.join("room");
+      node.emit(EVENT_RAW, holderNode, JSON.stringify(hello), "room");
+      node.emit(EVENT_RAW, holderNode, encodeCapabilityPresent(cap), "room");
+      node.emit(EVENT_RAW, holderNode, encode({ v: 1, type: "consumer_hello" }), "room");
+      await vi.waitFor(() => expect(onMessage).toHaveBeenCalledTimes(1));
+      expect(observed).toEqual([{ did: holder.did, grants: [cap] }]);
+      expect(onVerifiedChange).toHaveBeenCalledWith(expect.objectContaining({ node: holderNode, did: holder.did, reason: "verified" }));
+      expect(onCapabilityPresented).toHaveBeenCalledWith(holderNode, cap);
+      expect(await network.checkPeerCapability(holderNode, { svc: "ai", act: "infer", res: "*" })).toMatchObject({ ok: true });
+      node.emit(EVENT_PEER_DISCONNECTED, holderNode, null, "room");
+      expect(network.verifiedDid(holderNode)).toBeUndefined();
+      expect(network.presentedCapabilities(holderNode)).toEqual([]);
+      expect(await network.checkPeerCapability(holderNode, { svc: "ai", act: "infer", res: "*" })).toBeUndefined();
+      expect(onVerifiedChange).toHaveBeenLastCalledWith(expect.objectContaining({ reason: "disconnected", did: undefined }));
+    } finally { network.destroy(); }
+  });
+
+  it("accepts delivered grants from the verified issuer and presents them back", async () => {
+    const [issuer, holder] = await Promise.all([createDidIdentity(), createDidIdentity()]);
+    const issuerNode = await nodeIdForDid(issuer.did);
+    const node = new FakeMistNode(await nodeIdForDid(holder.did));
+    const now = Date.now();
+    const cap = await issueCapability({ identity: issuer, aud: holder.did, nbf: now, exp: now + 60_000 });
+    const onCapabilityDelivered = vi.fn();
+    const onCapabilitySent = vi.fn();
+    const network = new Network({ createNode: () => node, peerAuth: { identity: holder, onCapabilityDelivered, onCapabilitySent } });
+    try {
+      await network.join("room");
+      const hello = await createDidHello({ identity: issuer, room: "room", node: issuerNode, re: false, now });
+      node.emit(EVENT_RAW, issuerNode, JSON.stringify(hello), "room");
+      node.emit(EVENT_RAW, issuerNode, encodeCapabilityDeliver(cap), "room");
+      await vi.waitFor(() => expect(onCapabilitySent).toHaveBeenCalledWith(issuerNode, cap));
+      expect(onCapabilityDelivered).toHaveBeenCalledWith(cap);
+      expect(network.heldCapabilities).toEqual([cap]);
+      expect(node.sent.map(s => decodeRaw(s.payload).t)).toEqual([
+        "mistl-did-hello-v1", "mistl-did-hello-v1", "mistl-cap-present-v1",
+      ]);
+      expect(node.sent[2]).toMatchObject({ toId: issuerNode, delivery: DELIVERY_RELIABLE, roomId: "room" });
+    } finally { network.destroy(); }
+  });
+
+  it("revokes a locally issued grant immediately and broadcasts the signed revocation", async () => {
+    const [issuer, holder] = await Promise.all([createDidIdentity(), createDidIdentity()]);
+    const issuerNode = await nodeIdForDid(issuer.did);
+    const holderNode = await nodeIdForDid(holder.did);
+    const node = new FakeMistNode(issuerNode);
+    const now = Date.now();
+    const cap = await issueCapability({ identity: issuer, aud: holder.did, nbf: now, exp: now + 60_000 });
+    const network = new Network({ createNode: () => node, peerAuth: { identity: issuer } });
+    try {
+      expect(await network.addIssuedCapability(cap)).toBe(true);
+      await network.join("room");
+      node.emit(EVENT_RAW, holderNode, JSON.stringify(await createDidHello({ identity: holder, room: "room", node: holderNode, re: true, now })), "room");
+      node.emit(EVENT_RAW, holderNode, encodeCapabilityPresent(cap), "room");
+      await vi.waitFor(() => expect(network.presentedCapabilities(holderNode)).toEqual([cap]));
+      expect(network.revokeCapability(cap.id)).toBe(true);
+      expect(network.presentedCapabilities(holderNode)).toEqual([]);
+      expect(network.issuedCapabilities).toEqual([{ cap, revoked: true }]);
+      await vi.waitFor(() => expect(node.sent.some(s => decodeRaw(s.payload).t === "mistl-cap-revoke-v1")).toBe(true));
+      const revoke = node.sent.find(s => decodeRaw(s.payload).t === "mistl-cap-revoke-v1")!;
+      expect(await verifyCapabilityRevoke(revoke.payload, {
+        now: Date.now(), peerDid: issuer.did, fromNode: issuerNode, trustedIssuers: [issuer.did],
+      })).toMatchObject({ ids: [cap.id] });
+    } finally { network.destroy(); }
+  });
+
+  it("keeps anonymous peers compatible and ignores events from other rooms", async () => {
+    const identity = await createDidIdentity();
+    const node = new FakeMistNode(await nodeIdForDid(identity.did));
+    const onMessage = vi.fn();
+    const network = new Network({ createNode: () => node, peerAuth: { identity }, callbacks: { onMessage } });
+    try {
+      await network.join("room");
+      node.emit(EVENT_RAW, "legacy-peer", encode({ v: 1, type: "consumer_hello" }), "other");
+      node.emit(EVENT_RAW, "legacy-peer", encode({ v: 1, type: "consumer_hello" }), "room");
+      expect(onMessage).toHaveBeenCalledTimes(1);
+      expect(network.verifiedDid("legacy-peer")).toBeUndefined();
+    } finally { network.destroy(); }
   });
 });

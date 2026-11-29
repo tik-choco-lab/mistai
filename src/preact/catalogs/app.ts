@@ -1,8 +1,23 @@
 import { defineMessages } from './types.js'
+import { REMOTE_ERROR_MESSAGES } from '../../messages.js'
+
+function remoteErrors(locale: keyof typeof REMOTE_ERROR_MESSAGES) {
+  const messages = REMOTE_ERROR_MESSAGES[locale]
+  return {
+    'network-error-unsupported-service': messages.UNSUPPORTED_SERVICE,
+    'network-error-model-not-shared': messages.MODEL_NOT_SHARED,
+    'network-error-forbidden': messages.FORBIDDEN,
+    'network-error-usage-limit-exceeded': messages.USAGE_LIMIT_EXCEEDED,
+    'network-error-unsupported-path': messages.UNSUPPORTED_PATH,
+    'network-error-request-rejected': messages.REQUEST_REJECTED,
+    'network-error-request-too-large': messages.REQUEST_TOO_LARGE,
+  }
+}
 
 // App shell (top bar, tabs), settings frame, and speech errors.
 export const appMessages = defineMessages({
   en: {
+    ...remoteErrors('en'),
     'tab-translate': 'Translate',
     'tab-kanji': 'Kanji',
     'tab-transcribe': 'Transcribe',
@@ -30,6 +45,7 @@ export const appMessages = defineMessages({
       'Browser speech recognition only works live from the microphone; switch the STT engine to API or Network to transcribe an audio file.',
   },
   ja: {
+    ...remoteErrors('ja'),
     'tab-translate': '翻訳',
     'tab-kanji': '漢字',
     'tab-transcribe': '文字起こし',
@@ -57,6 +73,7 @@ export const appMessages = defineMessages({
       'ブラウザの音声認識はマイクからのライブ入力のみ対応しています。音声ファイルを文字起こしするには、STTエンジンをAPIまたはネットワークに切り替えてください。',
   },
   'zh-CN': {
+    ...remoteErrors('zh-CN'),
     'tab-translate': '翻译',
     'tab-kanji': '汉字',
     'tab-transcribe': '语音转写',
@@ -81,6 +98,7 @@ export const appMessages = defineMessages({
     'stt-browser-file-unsupported': '浏览器语音识别仅支持通过麦克风实时输入。要转写音频文件，请将 STT 引擎切换为 API 或网络。',
   },
   'zh-TW': {
+    ...remoteErrors('zh-TW'),
     'tab-translate': '翻譯',
     'tab-kanji': '漢字',
     'tab-transcribe': '語音轉寫',

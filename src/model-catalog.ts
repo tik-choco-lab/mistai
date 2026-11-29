@@ -1,6 +1,7 @@
 // Ported from tc-translate/lib/providerModels.ts: SWR, dedupe and connection guards.
 import { fetchModels } from './openai.js';
-import { localStorageLlmConfigStore, normalizeBaseUrl, isNetworkProviderBaseUrl, roomIdFromBaseUrl, type LlmConfigStore, type LlmProviderV1, type SharedLlmConfigV1 } from './llm-config.js';
+import { localStorageLlmConfigStore, normalizeBaseUrl, isNetworkProviderBaseUrl, roomIdFromBaseUrl, normalizeModelInfo, providerModelInfo, type LlmConfigStore, type LlmProviderV1, type ModelRefV1, type SharedLlmConfigV1 } from './llm-config.js';
+import type { ModelInfo } from './protocol.js';
 import { MistaiError } from './errors.js';
 import { roomConsumer } from './rooms.js';
 
@@ -17,7 +18,19 @@ export interface ModelCatalog {
   revalidate(): Promise<void>;
   status(input: string | LlmProviderV1): ModelFetchStatus | undefined;
   subscribeStatus(cb: () => void): () => void;
-  cacheRoomModels(room: string, models: string[]): void;
+  getModelInfo(ref: ModelRefV1): ModelInfo | undefined;
+  getModelInfo(input: string | LlmProviderV1, model: string): ModelInfo | undefined;
+  cacheRoomModels(room: string, models: string[], modelInfo?: Readonly<Record<string, ModelInfo>>): void;
+}
+/** A fresh announcement replaces metadata for its live models; offline models remain cached. */
+function updateRoomModels(provider: LlmProviderV1, models: string[], modelInfo?: unknown): void {
+  const live = new Set(models);
+  const prior = Object.entries(provider.modelInfo ?? {}).filter(([model]) => !live.has(model));
+  const info = normalizeModelInfo(modelInfo, models);
+  provider.models = [...new Set([...models, ...(provider.models ?? [])])].sort((a, b) => a.localeCompare(b));
+  const merged = normalizeModelInfo(Object.fromEntries([...prior, ...Object.entries(info ?? {})]), provider.models);
+  if (merged) provider.modelInfo = merged;
+  else delete provider.modelInfo;
 }
 const connectionKey = (p: LlmProviderV1) => JSON.stringify([p.baseUrl, p.apiKey, p.enabled !== false]);
 const httpFetchModels: ModelListFetcher = (provider, { signal }) =>
@@ -42,14 +55,22 @@ export function createModelCatalog(options: ModelCatalogOptions = {}): ModelCata
     const current = config?.providers.find(value => value.id === p.id);
     return current && current.enabled !== false && connectionKey(current) === connectionKey(p) ? current : undefined;
   }
-  function cacheRoomModels(room: string, models: string[]): void {
+  function getModelInfo(input: string | LlmProviderV1 | ModelRefV1, model?: string): ModelInfo | undefined {
+    const ref = typeof input !== 'string' && 'providerId' in input ? input : undefined;
+    const provider = typeof input === 'string' || ref
+      ? store.get()?.providers.find(p => p.id === (ref?.providerId ?? input))
+      : input as LlmProviderV1;
+    const name = ref?.model ?? model;
+    return provider && name !== undefined ? providerModelInfo(provider, name) : undefined;
+  }
+  function cacheRoomModels(room: string, models: string[], modelInfo?: Readonly<Record<string, ModelInfo>>): void {
     const snapshot = store.get();
     if (!snapshot) return;
     const config = structuredClone(snapshot);
     const providers = config.providers.filter(p => p.enabled !== false && isNetworkProviderBaseUrl(p.baseUrl) && roomIdFromBaseUrl(p.baseUrl) === room.trim());
     if (!providers.length) return;
     for (const provider of providers) {
-      provider.models = [...new Set([...models, ...(provider.models ?? [])])].sort((a, b) => a.localeCompare(b));
+      updateRoomModels(provider, models, modelInfo);
       provider.modelsFetchedAt = new Date().toISOString();
     }
     const publish = () => providers.forEach(provider => setStatus(provider, { phase: 'ok' }));
@@ -84,14 +105,17 @@ export function createModelCatalog(options: ModelCatalogOptions = {}): ModelCata
       try {
         setStatus(provider, { phase: 'fetching' });
         let models: string[];
-        if (isNetworkProviderBaseUrl(provider.baseUrl)) {
+        let roomInfo: Readonly<Record<string, ModelInfo>> | undefined;
+        const roomProvider = isNetworkProviderBaseUrl(provider.baseUrl);
+        if (roomProvider) {
           const room = roomIdFromBaseUrl(provider.baseUrl);
           const client = roomConsumer(room, catalog);
           await client.connect(room);
           const status = client.status;
           if (status.phase === 'error') throw new Error(status.message);
           if (status.phase === 'idle') return;
-          models = [...new Set([...(status.phase === 'connected' ? status.models ?? [] : []), ...(currentProvider(provider)?.models ?? [])])];
+          models = status.phase === 'connected' ? status.models ?? [] : [];
+          roomInfo = status.phase === 'connected' ? status.modelInfo : undefined;
         } else {
           try {
             const signal = controller.signal;
@@ -113,7 +137,14 @@ export function createModelCatalog(options: ModelCatalogOptions = {}): ModelCata
         if (!snapshot || !currentProvider(provider, snapshot)) return;
         const config = structuredClone(snapshot);
         const current = config.providers.find(p => p.id === id)!;
-        current.models = models; current.modelsFetchedAt = new Date().toISOString();
+        if (roomProvider) updateRoomModels(current, models, roomInfo);
+        else {
+          current.models = models;
+          const info = normalizeModelInfo(current.modelInfo, models);
+          if (info) current.modelInfo = info;
+          else delete current.modelInfo;
+        }
+        current.modelsFetchedAt = new Date().toISOString();
         await store.set(config);
         if (isCurrent() && currentProvider(provider)) setStatus(current, { phase: 'ok' });
       } catch (error) {
@@ -129,7 +160,7 @@ export function createModelCatalog(options: ModelCatalogOptions = {}): ModelCata
     return promise;
   }
   function revalidate(): Promise<void> { return Promise.all((store.get()?.providers ?? []).map(p => refresh(p))).then(() => {}); }
-  const catalog: ModelCatalog = { store, fetchModels: options.fetchModels, refresh, revalidate, status, subscribeStatus, cacheRoomModels };
+  const catalog: ModelCatalog = { store, fetchModels: options.fetchModels, refresh, revalidate, status, subscribeStatus, getModelInfo, cacheRoomModels };
   return catalog;
 }
 
@@ -138,4 +169,4 @@ export function refreshProviderModels(input: string | LlmProviderV1 | SharedLlmC
 export function revalidateProviderModels(): Promise<void> { return defaultModelCatalog.revalidate(); }
 export function modelFetchStatus(input: string | LlmProviderV1): ModelFetchStatus | undefined { return defaultModelCatalog.status(input); }
 export function subscribeModelFetchStatus(cb: () => void): () => void { return defaultModelCatalog.subscribeStatus(cb); }
-export function cacheRoomModels(room: string, models: string[]): void { defaultModelCatalog.cacheRoomModels(room, models); }
+export function cacheRoomModels(room: string, models: string[], modelInfo?: Readonly<Record<string, ModelInfo>>): void { defaultModelCatalog.cacheRoomModels(room, models, modelInfo); }

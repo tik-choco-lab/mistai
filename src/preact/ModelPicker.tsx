@@ -4,7 +4,8 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from 'preact/hook
 import { useSettingsI18n } from './i18n.js'
 import type { LlmProviderV1, ModelRefV1 } from '../llm-config.js'
 import { roomConsumer, type ConsumerStatus } from '../rooms.js'
-import { isNetworkProviderBaseUrl, NETWORK_VOICE_AUTO_MODEL, roomIdFromBaseUrl } from '../llm-config.js'
+import { isNetworkProviderBaseUrl, isChatModel, providerModelInfo, NETWORK_VOICE_AUTO_MODEL, roomIdFromBaseUrl } from '../llm-config.js'
+import type { ModelInfo } from '../protocol.js'
 import { useLlmEnvironment } from './environment.js'
 import { ModelRefreshButton } from './ModelFetchState.js'
 import { useModelFetchStatus } from './hooks.js'
@@ -15,6 +16,18 @@ export function sameModel(a?: ModelRefV1, b?: ModelRefV1) { return !!a && !!b &&
 export function modelKey(ref: ModelRefV1) { return JSON.stringify([ref.providerId, ref.model]) }
 export function matchesModelQuery(ref: ModelRefV1, provider: LlmProviderV1, query: string) {
   return query.toLowerCase().trim().split(/\s+/).filter(Boolean).every(token => `${ref.model} ${provider.label}`.toLowerCase().includes(token))
+}
+/** Live metadata takes precedence for currently advertised models, even if it is absent. */
+export function pickerModelInfo(provider: LlmProviderV1, model: string, status?: ConsumerStatus): ModelInfo | undefined {
+  if (status?.phase === 'connected' && status.models?.includes(model)) {
+    const info = status.modelInfo
+    return info && Object.hasOwn(info, model) ? info[model] : undefined
+  }
+  return providerModelInfo(provider, model)
+}
+export function MeteredBadge({ info }: { info?: ModelInfo }) {
+  const { t } = useSettingsI18n()
+  return info?.metered === true ? <span class="model-metered-badge">{t('models-metered')}</span> : null
 }
 export function useLiveModels(providers: LlmProviderV1[]) {
   const { catalog } = useLlmEnvironment()
@@ -77,9 +90,13 @@ function ChecklistPicker({ providers, value, inheritedValue, recent, onChange, l
   useModelFetchStatus()
   useEffect(() => { if (autoFetch && (open || checklist)) void catalog.revalidate() }, [open, checklist, catalog, autoFetch])
   const enabled = providers.filter(p => p.enabled !== false && (!checklist || !isNetworkProviderBaseUrl(p.baseUrl)))
+  const infoFor = (ref: ModelRefV1) => {
+    const provider = enabled.find(p => p.id === ref.providerId)
+    return provider && pickerModelInfo(provider, ref.model, statuses[provider.id])
+  }
   const matches = (ref: ModelRefV1) => {
     const provider = enabled.find(p => p.id === ref.providerId)
-    return provider && matchesModelQuery(ref, provider, query)
+    return provider && (voice || checklist || isChatModel(infoFor(ref))) && matchesModelQuery(ref, provider, query)
   }
   type Entry = { ref?: ModelRefV1; text: string; section: string; group?: string; dim?: boolean }
   const entries: Entry[] = []
@@ -172,6 +189,7 @@ function ChecklistPicker({ providers, value, inheritedValue, recent, onChange, l
           {entry.section && entry.group !== entries[i - 1]?.group && <div class="model-picker-group">{entry.section}</div>}
           <button type="button" id={`model-option-${pickerId}-${i}`} role="option" aria-selected={checklist ? !!shared?.some(ref => sameModel(ref, entry.ref)) : entry.ref ? sameModel(assigned, entry.ref) : !value} data-provider-id={entry.ref?.providerId} data-model={entry.ref?.model} data-active={activeIndex === i} class={`model-picker-option ${entry.dim ? 'cached' : ''}`} onMouseEnter={() => setActive(i)} onClick={() => choose(entry)}>
             {checklist ? <span class="model-check" aria-hidden="true">{shared?.some(ref => sameModel(ref, entry.ref)) ? '☑' : '☐'}</span> : sameModel(assigned, entry.ref) && <span class="model-check" aria-hidden="true">✓</span>}<span class="model-option-text">{entry.text}</span>
+            {entry.ref && <MeteredBadge info={infoFor(entry.ref)} />}
             {!checklist && !!query.trim() && recent.some(ref => sameModel(ref, entry.ref)) && <span class="model-recent-mark">{t('models-recent')}</span>}
           </button>
         </div>)}
@@ -179,7 +197,7 @@ function ChecklistPicker({ providers, value, inheritedValue, recent, onChange, l
       </div>
     </div>
   return <div class={`model-picker ${checklist ? 'model-checklist' : ''}`} ref={root}>
-    {!checklist && <button ref={trigger} type="button" class="model-picker-trigger" aria-label={label} title={shown} aria-expanded={open} onKeyDown={onKeyDown} onClick={() => { setOpen(!open); setQuery(''); setActive(0) }}><span class="model-trigger-text">{assigned && assigned.model !== NETWORK_VOICE_AUTO_MODEL ? `${!value ? `${clearLabel} · ` : ''}${assigned.model}` : shown}</span>{assigned && assigned.model !== NETWORK_VOICE_AUTO_MODEL && <span class="model-trigger-provider">· {provider?.label ?? assigned.providerId}</span>}<ChevronDown size={16} class="picker-chevron" /></button>}
+    {!checklist && <button ref={trigger} type="button" class="model-picker-trigger" aria-label={label} title={shown} aria-expanded={open} onKeyDown={onKeyDown} onClick={() => { setOpen(!open); setQuery(''); setActive(0) }}><span class="model-trigger-text">{assigned && assigned.model !== NETWORK_VOICE_AUTO_MODEL ? `${!value ? `${clearLabel} · ` : ''}${assigned.model}` : shown}</span>{assigned && assigned.model !== NETWORK_VOICE_AUTO_MODEL && <span class="model-trigger-provider">· {provider?.label ?? assigned.providerId}</span>}{assigned && assigned.model !== NETWORK_VOICE_AUTO_MODEL && <MeteredBadge info={infoFor(assigned)} />}<ChevronDown size={16} class="picker-chevron" /></button>}
     {warning && <p class="model-warning" role="status">{warning}</p>}
     {(present || checklist) && (checklist ? list : createPortal(list, document.body))}
   </div>

@@ -1,4 +1,5 @@
 // Shared v1 contract. Legacy preset/network fields are read for migration only.
+import { mergeModelInfo, type ModelInfo } from './protocol.js';
 export const LLM_CONFIG_KEY = "tc-shared-llm-config-v1";
 export const LLM_CONFIG_VERSION = 1;
 
@@ -10,8 +11,27 @@ export type LlmProviderV1 = {
   apiKey: string;
   enabled?: boolean;
   models?: string[];
+  /** Optional discovery metadata, keyed by model id. */
+  modelInfo?: Record<string, ModelInfo>;
   modelsFetchedAt?: string;
 };
+
+/** Normalize optional metadata without rejecting an otherwise valid connection. */
+export function normalizeModelInfo(value: unknown, models?: readonly string[]): Record<string, ModelInfo> | undefined {
+  // Reuse the wire validation (including UTF-8 key limits and open kind set).
+  const info = mergeModelInfo([{ nodeId: '', modelInfo: value as Record<string, ModelInfo> }]);
+  const allowed = models && new Set(models);
+  const entries = Object.entries(info).filter(([model]) => !allowed || allowed.has(model));
+  return entries.length ? Object.fromEntries(entries) : undefined;
+}
+
+export function isChatModel(info?: ModelInfo): boolean {
+  return info?.kind === undefined || info.kind === 'chat';
+}
+
+export function providerModelInfo(provider: LlmProviderV1, model: string): ModelInfo | undefined {
+  return provider.modelInfo && Object.hasOwn(provider.modelInfo, model) ? provider.modelInfo[model] : undefined;
+}
 
 /** Legacy data retained unchanged for unmigrated same-origin apps. */
 type ModelPresetV1 = {
@@ -119,7 +139,11 @@ function sanitizeLlmConfig(value: unknown): SharedLlmConfigV1 | null {
 
   const config: SharedLlmConfigV1 = {
     v: 1,
-    providers: record.providers.filter(isLlmProviderV1),
+    providers: record.providers.filter(isLlmProviderV1).map(provider => {
+      const { modelInfo, ...rest } = provider;
+      const info = normalizeModelInfo(modelInfo, provider.models);
+      return info ? { ...rest, modelInfo: info } : rest;
+    }),
     presets: Array.isArray(record.presets) ? record.presets.filter(isModelPresetV1) : [],
     defaultPresetId: typeof record.defaultPresetId === "string" ? record.defaultPresetId : "",
     network: { roomId: typeof network.roomId === "string" ? network.roomId : "" },
@@ -291,7 +315,16 @@ export function createProvider(config: SharedLlmConfigV1, label: string): string
 }
 export function patchProvider(config: SharedLlmConfigV1, id: string, patch: Partial<Omit<LlmProviderV1, 'id'>>): void {
   const provider = config.providers.find(p => p.id === id)
-  if (provider) Object.assign(provider, patch)
+  if (provider) {
+    if ((patch.baseUrl !== undefined && patch.baseUrl !== provider.baseUrl ||
+         patch.apiKey !== undefined && patch.apiKey !== provider.apiKey) && !('modelInfo' in patch)) {
+      delete provider.modelInfo;
+    }
+    Object.assign(provider, patch);
+    const info = normalizeModelInfo(provider.modelInfo, provider.models);
+    if (info) provider.modelInfo = info;
+    else delete provider.modelInfo;
+  }
 }
 export function deleteProvider(config: SharedLlmConfigV1, id: string): void {
   config.providers = config.providers.filter(p => p.id !== id)

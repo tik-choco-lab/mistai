@@ -110,6 +110,7 @@
 .model-check { font-size: 17px; }
 .model-option-text { min-width: 0; flex: 1; }
 .model-recent-mark { flex: none; font-size: 10px; color: var(--text-muted); }
+.model-metered-badge { display: inline-block; flex: none; padding: 1px 5px; border: 1px solid currentColor; border-radius: 4px; color: var(--text-muted); font-size: 10px; white-space: nowrap; }
 .sharing-panel { display: grid; gap: 14px; min-width: 0; }
 .sharing-room-chips, .sharing-model-chips { display: flex; flex-wrap: wrap; gap: 8px; }
 .sharing-room-chip, .sharing-model-chips button { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface); color: var(--text); font-size: 12px; cursor: pointer; }

@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { createSharedNodeScope } from "../shared-node.js";
+import { createSharedNodeScope, sharedNodeScopeId } from "../shared-node.js";
 import { FakeMistNode } from "./fake-node.js";
+import { Network, EVENT_RAW, DELIVERY_RELIABLE } from "../node.js";
+import { createDidIdentity } from "../identity/didKey.js";
+import { nodeIdForDid } from "../identity/mistl-sign.js";
 
 describe("createSharedNodeScope", () => {
   it("multiplexes every handle in a scope onto one real node (first nodeId wins)", async () => {
@@ -176,5 +179,90 @@ describe("createSharedNodeScope", () => {
     expect(realNodesX).toHaveLength(1);
     expect(realNodesY).toHaveLength(1);
     expect(realNodesX[0]).not.toBe(realNodesY[0]);
+  });
+
+  it("rejects a DID network on an already initialized incompatible scope", async () => {
+    const real = new FakeMistNode("legacy-id");
+    const factory = createSharedNodeScope(() => real);
+    const legacy = factory("legacy-id");
+    await legacy.init();
+    await legacy.joinRoom("legacy-room");
+    const identity = await createDidIdentity();
+    const network = new Network({ createNode: factory, peerAuth: { identity } });
+    try {
+      await expect(network.join("auth-room")).rejects.toThrow("DID-derived");
+      expect(sharedNodeScopeId(factory)).toBe("legacy-id");
+      expect(real.joinedRooms).toEqual(["legacy-room"]);
+      expect(real.sent).toHaveLength(0);
+    } finally { network.destroy(); legacy.leaveRoom(); }
+  });
+
+  it("shares the DID-derived id for matching identities across rooms", async () => {
+    const identity = await createDidIdentity();
+    const id = await nodeIdForDid(identity.did);
+    const realNodes: FakeMistNode[] = [];
+    const factory = createSharedNodeScope(nodeId => {
+      const node = new FakeMistNode(nodeId);
+      realNodes.push(node);
+      return node;
+    });
+    const a = new Network({ createNode: factory, peerAuth: { identity } });
+    const b = new Network({ createNode: factory, peerAuth: { identity } });
+    try {
+      await Promise.all([a.join("a"), b.join("b")]);
+      expect(realNodes).toHaveLength(1);
+      expect(sharedNodeScopeId(factory)).toBe(id);
+      expect(realNodes[0].sent.map(s => s.roomId).sort()).toEqual(["a", "b"]);
+      a.destroy();
+      expect(realNodes[0].leftRooms).toEqual(["a"]);
+    } finally { a.destroy(); b.destroy(); }
+  });
+
+  it("sends automatic DID handshake traffic once per shared node and room, handing over on leave", async () => {
+    const identity = await createDidIdentity();
+    const realNodes: FakeMistNode[] = [];
+    const factory = createSharedNodeScope(nodeId => {
+      const node = new FakeMistNode(nodeId);
+      realNodes.push(node);
+      return node;
+    });
+    const hellos = () => realNodes[0].sent.filter(s => new TextDecoder().decode(s.payload as Uint8Array).includes("mistl-did-hello-v1")).length;
+    const consumer = new Network({ createNode: factory, peerAuth: { identity } });
+    const provider = new Network({ createNode: factory, peerAuth: { identity } });
+    try {
+      await consumer.join("room");
+      const afterFirst = hellos();
+      expect(afterFirst).toBeGreaterThan(0);
+      await provider.join("room");
+      expect(hellos()).toBe(afterFirst);
+      consumer.destroy();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(hellos()).toBeGreaterThan(afterFirst);
+    } finally { consumer.destroy(); provider.destroy(); }
+  });
+
+  it("enforces the required id at init even if another handle initializes first", async () => {
+    const factory = createSharedNodeScope(id => new FakeMistNode(id));
+    const strict = factory("did-derived-id");
+    strict.requireNodeId?.("did-derived-id");
+    await factory("legacy-id").init();
+    await expect(strict.init()).rejects.toThrow("DID-derived");
+  });
+
+  it("preserves room tags and sends only to the requested joined room", async () => {
+    const real = new FakeMistNode("id");
+    const handle = createSharedNodeScope(() => real)("id");
+    await handle.init();
+    await handle.joinRoom("a");
+    await handle.joinRoom("b");
+    const events: string[] = [];
+    handle.onEvent((_event, _peer, _payload, room) => { if (room) events.push(room); });
+    real.emit(EVENT_RAW, "peer", "hello", "b");
+    expect(events).toEqual(["b"]);
+    const payload = new Uint8Array([1, 2]);
+    handle.sendMessage("peer", payload, DELIVERY_RELIABLE, "a");
+    handle.sendMessage("peer", payload, DELIVERY_RELIABLE, "unjoined");
+    expect(real.sent).toEqual([{ toId: "peer", payload, delivery: DELIVERY_RELIABLE, roomId: "a" }]);
+    handle.leaveRoom();
   });
 });

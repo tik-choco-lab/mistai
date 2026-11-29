@@ -65,3 +65,40 @@ export function chunkBase64(base64: string, size = VOICE_CHUNK_SIZE): string[] {
   for (let i = 0; i < base64.length; i += size) chunks.push(base64.slice(i, i + size));
   return chunks;
 }
+
+/** Encode large buffers without a per-byte string rope or argument-list spread.
+ * Each block is a multiple of three bytes, so only the last block is padded.
+ */
+export function bytesToBase64Large(bytes: Uint8Array): string {
+  const block = 9 * 1024;
+  const encoded = new Uint8Array(Math.ceil(bytes.length / 3) * 4);
+  const encoder = new TextEncoder();
+  let written = 0;
+  for (let at = 0; at < bytes.length; at += block) {
+    const part = bytesToBase64(bytes.subarray(at, at + block));
+    written += encoder.encodeInto(part, encoded.subarray(written)).written;
+  }
+  return new TextDecoder().decode(encoded);
+}
+
+/** Rust base64 STANDARD-compatible decoding: require padding and zero unused
+ * bits; unlike atob, do not accept whitespace or unpadded input.
+ */
+export function base64ToBytesStrict(base64: string): Uint8Array<ArrayBuffer> {
+  const padding = base64.endsWith("==") ? 2 : base64.endsWith("=") ? 1 : 0;
+  const end = base64.length - padding;
+  if (base64.length % 4 !== 0 || /[^A-Za-z0-9+/]/.test(base64.slice(0, end)) ||
+      (padding === 2 && (B64_ALPHABET.indexOf(base64[end - 1]) & 15) !== 0) ||
+      (padding === 1 && (B64_ALPHABET.indexOf(base64[end - 1]) & 3) !== 0)) {
+    throw new Error("Invalid standard base64");
+  }
+  const bytes = new Uint8Array(base64.length / 4 * 3 - padding);
+  const block = 12 * 1024;
+  let at = 0;
+  for (let i = 0; i < base64.length; i += block) {
+    const part = base64ToBytes(base64.slice(i, i + block));
+    bytes.set(part, at);
+    at += part.length;
+  }
+  return bytes;
+}

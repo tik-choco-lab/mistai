@@ -24,6 +24,7 @@ import type { OaiUpstream } from "../tunnel.js";
 import { FakeMistNode } from "./fake-node.js";
 import { EVENT_PEER_CONNECTED, EVENT_PEER_DISCONNECTED, EVENT_RAW } from "../node.js";
 import { encode } from "../protocol.js";
+import type { LlmCallFn } from "../provider.js";
 
 // preact.render()'s only use of `document` is an identity check
 // (`parentDom == document`); an empty stub satisfies it without pulling in a
@@ -54,6 +55,24 @@ function helloMessages(node: FakeMistNode) {
 }
 
 describe("useNetworkProvider hello re-broadcast", () => {
+  it("advertises all OAI services and forwards raw STT extras plus OAI resolver context", async () => {
+    const node = new FakeMistNode("provider");
+    const resolveOaiUpstream = vi.fn(() => ({ baseUrl: "https://api.example.test/v1", apiKey: "k", model: "m" }));
+    const transcribe = vi.fn(async () => ({ body: new Uint8Array([97]), contentType: "text/plain" }));
+    const fetchFn = vi.fn(async () => new Response("{}", { headers: { "content-type": "application/json" } }));
+    vi.stubGlobal("fetch", fetchFn);
+    const { unmount } = renderProviderHook(() => ({ enabled: true, roomId: "team", createNode: () => node, resolveOaiUpstream, transcribe }));
+    try {
+      await flushEffects();
+      expect(helloMessages(node)[0]?.msg).toMatchObject({ services: ["stt", "oai", "oai_chat", "oai_responses", "oai_completions", "oai_multipart"] });
+      const extra: [string,string][] = [["response_format", "text"], ["include[]", "a"], ["include[]", "b"]];
+      node.emit(EVENT_RAW, "consumer", encode({ v: 1, type: "stt_request", id: "raw", seq: 0, last: true, data: "YQ==", mime: "audio/wav", model: "speech", fileName: "clip.wav", extra }));
+      await vi.waitFor(() => expect(transcribe).toHaveBeenCalledWith(expect.any(Blob), "audio/wav", "speech", "clip.wav", extra));
+      node.emit(EVENT_RAW, "consumer", encode({ v: 1, type: "oai_request", id: "responses", seq: 0, last: true, data: "eyJtb2RlbCI6Im0ifQ==", method: "POST", path: "/responses" }));
+      await vi.waitFor(() => expect(resolveOaiUpstream).toHaveBeenCalledWith("/responses", { model: "m" }, expect.objectContaining({ fromId: "consumer", model: "m", policy: expect.objectContaining({ family: "responses" }) })));
+      await vi.waitFor(() => expect(node.sentMessages().some(s => s.msg?.type === "oai_response" && s.msg.id === "responses")).toBe(true));
+    } finally { unmount(); vi.unstubAllGlobals(); }
+  });
   it("answers consumer hello once per connection, even before a state render", async () => {
     const node = new FakeMistNode("provider");
     let advertisedModels = ["m1"];
@@ -90,6 +109,34 @@ describe("useNetworkProvider hello re-broadcast", () => {
     } finally { unmount(); }
   });
 
+  it("meters completed OAI and voice output without charging rejected voice uploads", async () => {
+    const node = new FakeMistNode("provider");
+    const transcribe = vi.fn(async () => "猫");
+    const callLlm = vi.fn<LlmCallFn>(async () => "unused");
+    const fetchFn = vi.fn(async () => new Response(JSON.stringify({ output: [{ type: "message", content: [{ type: "output_text", text: "a😀" }] }] }), { headers: { "content-type": "application/json" } }));
+    vi.stubGlobal("fetch", fetchFn);
+    const { unmount } = renderProviderHook(() => ({ enabled: true, roomId: "team", createNode: () => node, transcribe, callLlm,
+      resolveOaiUpstream: () => ({ baseUrl: "https://api.example.test/v1", apiKey: "" }),
+      authorizationPolicy: { limits: { max_requests: 10, max_output_chars: 3 } },
+    }));
+    const message = (id: string) => node.sentMessages().find(s => s.msg && "id" in s.msg && s.msg.id === id)?.msg;
+    const stt = { v: 1, type: "stt_request", id: "stt", seq: 0, last: true, data: "YQ==", mime: "audio/wav" } as const;
+    try {
+      await flushEffects();
+      node.emit(EVENT_RAW, "consumer", encode({ ...stt, id: "bad", seq: 1 }));
+      await vi.waitFor(() => expect(message("bad")).toMatchObject({ type: "voice_error" }));
+      node.emit(EVENT_RAW, "consumer", encode({ v: 1, type: "oai_request", id: "oai", seq: 0, last: true, data: "eyJtb2RlbCI6Im0ifQ==", method: "POST", path: "/responses" }));
+      await vi.waitFor(() => expect(message("oai")).toMatchObject({ type: "oai_response" }));
+      node.emit(EVENT_RAW, "consumer", encode(stt));
+      await vi.waitFor(() => expect(message("stt")).toMatchObject({ type: "stt_response", text: "猫" }));
+      node.emit(EVENT_RAW, "consumer", encode({ v: 1, type: "llm_request", id: "over-limit", messages: [{ role: "user", content: "hi" }] }));
+      await vi.waitFor(() => expect(message("over-limit")).toMatchObject({ type: "llm_error", code: "usage_limit_exceeded" }));
+      expect(fetchFn).toHaveBeenCalledOnce();
+      expect(transcribe).toHaveBeenCalledOnce();
+      expect(callLlm).not.toHaveBeenCalled();
+    } finally { unmount(); vi.unstubAllGlobals(); }
+  });
+
   it('forwards speech options through the live synthesize wrapper', async () => {
     const node = new FakeMistNode('provider');
     const synthesize = vi.fn(async () => ({ blob: new Blob([]), mime: 'audio/wav' }));
@@ -114,6 +161,34 @@ describe("useNetworkProvider hello re-broadcast", () => {
       node.emit(EVENT_RAW, 'consumer', encode({ v: 1, type: 'llm_request', id: 'effort', messages, reasoning_effort: 'none' }));
       await vi.waitFor(() => expect(node.sentMessages().find(sent => sent.msg?.type === 'llm_response_done')).toBeDefined());
       expect(callLlm).toHaveBeenCalledWith(messages, undefined, expect.any(Function), 'none');
+    } finally { unmount(); }
+  });
+
+  it("advertises tools on live opt-in and forwards the trailing tool options", async () => {
+    const node = new FakeMistNode("provider");
+    let supportsTools = false;
+    const tools = [{ type: "function", function: { name: "f" } }];
+    const calls = [{ id: "c", type: "function", function: { name: "f", arguments: "{}" } }];
+    const callLlm = vi.fn<LlmCallFn>(async (_messages, _model, _onDelta, _effort, options) => {
+      options?.onToolCalls?.(calls);
+      return "";
+    });
+    const { rerender, unmount } = renderProviderHook(() => ({
+      enabled: true, roomId: "team", createNode: () => node, callLlm, supportsTools,
+    }));
+    try {
+      await flushEffects();
+      expect(helloMessages(node).at(-1)?.msg).toMatchObject({ services: ["chat"] });
+      supportsTools = true;
+      rerender();
+      await flushEffects();
+      expect(helloMessages(node).at(-1)?.msg).toMatchObject({ services: ["chat", "tools"] });
+      const messages = [{ role: "user" as const, content: "hi" }];
+      node.emit(EVENT_RAW, "consumer", encode({ v: 1, type: "llm_request", id: "tool", messages, tools, tool_choice: "auto" }));
+      await vi.waitFor(() => expect(node.sentMessages().at(-1)?.msg).toMatchObject({ type: "llm_response_done", tool_calls: calls }));
+      expect(callLlm).toHaveBeenCalledExactlyOnceWith(messages, undefined, expect.any(Function), undefined, {
+        tools, tool_choice: "auto", onToolCalls: expect.any(Function),
+      });
     } finally { unmount(); }
   });
 

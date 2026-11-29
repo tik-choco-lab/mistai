@@ -1,9 +1,12 @@
 // Consumer-facing entry point for LLM Network requests. Lazily joins the
 // configured mist room on first use and maintains a table of announced
 // providers (keyed by the provider_hello sender), matching each request to
-// an eligible provider by service ("chat"/"tts"/"stt") and, when requested,
-// by advertised model — with a single-retry failover to another eligible
-// provider on disconnect/timeout/unsupported_service. The session is reused
+// an eligible provider by service ("chat"/"tts"/"stt", plus "tools" for
+// tool-calling chat) and, when requested,
+// by advertised model. Like mistl (develop src/ai/consumer.rs:917-925, "no
+// automatic failover"), a failed request is not resent by default; opt in with
+// `retry: true` for a single failover to another eligible provider on
+// disconnect/timeout/provider-scoped rejection. The session is reused
 // across requests as long as the room id doesn't change.
 //
 // Reworked from tc-translate/src/lib/mistllm/client.ts (a module singleton)
@@ -14,11 +17,13 @@
 // providers are tracked and matched per-request instead of pinning to the
 // first hello ever received.
 
-import { Network, type MistNodeLike } from "./node.js";
-import { MistaiError, type MistaiErrorCode } from "./errors.js";
+import { Network, type MistNodeLike, type PeerAuthOptions } from "./node.js";
+import { MistaiError, remoteErrorScope, type MistaiErrorCode } from "./errors.js";
 import { ConsumerService, type ConsumerRequestOptions } from "./consumer.js";
-import { VoiceConsumerService, type TtsRequestParams } from "./voice-consumer.js";
-import { helloServices, ERROR_CODE_UNSUPPORTED_SERVICE, type ChatMessage } from "./protocol.js";
+import { VoiceConsumerService, type TtsRequestParams, type SttOptions, type SttResult, type VoiceConsumerOptions } from "./voice-consumer.js";
+import { helloServices, mergeModelInfo, requestUsesTools, TOOLS_SERVICE, type ChatMessage, type ModelInfo } from "./protocol.js";
+
+export type { SttOptions, SttResult } from "./voice-consumer.js";
 
 const DEFAULT_PROVIDER_WAIT_TIMEOUT_MS = 10_000;
 // Matches VoiceConsumerService's REQUEST_TIMEOUT_MS default so chat and
@@ -34,6 +39,7 @@ type ServiceName = string;
 /** What the consumer knows about one announced provider. */
 interface ProviderInfo {
   models?: string[];
+  modelInfo?: Record<string, ModelInfo>;
   voices?: string[];
   services: readonly string[];
 }
@@ -42,13 +48,17 @@ interface ProviderInfo {
 export interface ProviderSelection {
   providerId: string;
   model?: string;
+  /** Metadata advertised by the selected provider, if available. */
+  modelInfo?: Record<string, ModelInfo>;
 }
 
 interface ProviderWaiter {
   service: ServiceName;
   model: string | undefined;
   voice: string | undefined;
+  strictModel: boolean;
   resolve: (selection: ProviderSelection) => void;
+  reject: (err: Error) => void;
 }
 
 /**
@@ -66,39 +76,56 @@ export type ConsumerStatus =
       providerId: string;
       /** Union of every announced provider's models, deduped. Absent if none advertised any. */
       models?: string[];
+      /** Combined metadata: first valid kind in node-id order, metered if any provider says so. */
+      modelInfo?: Record<string, ModelInfo>;
       /** Union of every announced provider's TTS voices, deduped. Absent if none advertised any. Consumed by LlmSettings' TTS voice picker (network engine) — see preact/settings.tsx. */
       voices?: string[];
       /** Every currently known provider in the table. */
-      providers: Array<{ id: string; models?: string[]; voices?: string[]; services: readonly string[] }>;
+      providers: Array<{ id: string; models?: string[]; modelInfo?: Record<string, ModelInfo>; voices?: string[]; services: readonly string[] }>;
     }
   | { phase: "error"; message: string; code?: MistaiErrorCode };
 
 export type ConsumerStatusListener = (status: ConsumerStatus) => void;
 
-export interface ConsumerClientOptions {
+export interface ConsumerChatRequestOptions extends Omit<ConsumerRequestOptions, "timeoutMs"> {
+  /** Require an explicitly advertised model match and exclude empty model lists. Overrides the client default (false). */
+  strictModel?: boolean;
+  /** Allow one failover before output. Off by default, like mistl: a resent request may be billed twice upstream. Never applied to metered models. Overrides the client default (false). */
+  retry?: boolean;
+}
+
+export interface ConsumerClientOptions extends Pick<VoiceConsumerOptions, "maxTtsTextChars" | "maxAudioBase64Chars" | "ttsRequestTimeoutMs" | "sttRequestTimeoutMs">,
+  Pick<ConsumerChatRequestOptions, "strictModel" | "retry"> {
   /** Factory for the app's vendored mist node (e.g. `(id) => new MistNode(id)`). */
   createNode: (nodeId: string) => MistNodeLike;
   /** Explicit identity, avoiding a localStorage lookup. */
   nodeId?: string;
   /** localStorage key for the persistent node id. Defaults to "mistai:node-id". */
   nodeIdStorageKey?: string;
+  /** Optional DID transport authentication; omitted keeps the legacy transport. */
+  peerAuth?: PeerAuthOptions;
   /** How long to wait for an eligible provider_hello before failing a request. Defaults to 10s. */
   providerWaitTimeoutMs?: number;
   /**
    * Per chat-request timeout passed to ConsumerService. Defaults to 120s
    * (matching the voice request timeout) so a chat request can't hang
    * forever. Pass 0 to disable the timeout and wait indefinitely.
+   * Voice deadlines remain independently configurable via ttsRequestTimeoutMs
+   * and sttRequestTimeoutMs (both default to 120s).
    */
   requestTimeoutMs?: number;
 }
 
 interface Session {
   roomId: string;
+  closed: boolean;
   network: Network;
   consumer: ConsumerService;
   voiceConsumer: VoiceConsumerService;
   providers: Map<string, ProviderInfo>;
   providerWaiters: ProviderWaiter[];
+  discoveryTimers: Map<string, ReturnType<typeof setTimeout>>;
+  rejectJoin?: (error: Error) => void;
 }
 
 /** Picks a uniformly random element from a non-empty array. */
@@ -147,15 +174,24 @@ function pickByVoice(
   return pickRandom(candidates)[0];
 }
 
+function matchesProvider(info: ProviderInfo, service: ServiceName, model: string | undefined, strictModel: boolean): boolean {
+  return info.services.includes(service) &&
+    (service !== TOOLS_SERVICE || info.services.includes("chat")) &&
+    (!strictModel || (model === undefined ? info.models?.length !== 0 : info.models?.includes(model) === true));
+}
+
 /**
  * Matches a request to an eligible provider from the table:
  *  1. Narrow to providers announcing `service` (via provider_hello.services;
- *     see helloServices()), excluding any id in `exclude`.
+ *     see helloServices()), excluding any id in `exclude`. Tool requests
+ *     require both "chat" and "tools".
  *  2. If a `model` was requested: prefer providers that advertised it in
  *     `models`; else prefer providers that didn't advertise a models list at
  *     all (send the request without a model so the provider's own default
  *     applies); else fall back to any eligible provider, sending the model
  *     anyway as a best effort (the upstream decides).
+ *     With strictModel, only an exact advertised match is eligible; explicit
+ *     empty model lists are ineligible even when no model is requested.
  *  3. Within whichever tier won above, if a `voice` was requested (tts only):
  *     apply the same three-tier preference to `voices` — see pickByVoice().
  *  4. Remaining ties are broken randomly.
@@ -167,48 +203,57 @@ export function selectProvider(
   model: string | undefined,
   voice?: string,
   exclude?: ReadonlySet<string>,
+  strictModel = false,
 ): ProviderSelection | null {
   const eligible = [...providers.entries()].filter(
-    ([id, info]) => info.services.includes(service) && !exclude?.has(id),
+    ([id, info]) => !exclude?.has(id) && matchesProvider(info, service, model, strictModel),
   );
   if (eligible.length === 0) return null;
 
+  const selection = (providerId: string, selectedModel?: string): ProviderSelection => {
+    const info = providers.get(providerId)?.modelInfo;
+    return { providerId, ...(selectedModel !== undefined ? { model: selectedModel } : {}),
+      ...(info !== undefined ? { modelInfo: info } : {}) };
+  };
+
   if (model === undefined) {
-    return { providerId: pickByVoice(eligible, service, voice) };
+    return selection(pickByVoice(eligible, service, voice));
   }
 
   const withModel = eligible.filter(([, info]) => info.models?.includes(model));
   if (withModel.length > 0) {
-    return { providerId: pickByVoice(withModel, service, voice), model };
+    return selection(pickByVoice(withModel, service, voice), model);
   }
 
   const modelListUnknown = eligible.filter(([, info]) => info.models === undefined);
   if (modelListUnknown.length > 0) {
     // These providers never advertised a models list — omit `model` and let
     // the provider apply its own default rather than guessing.
-    return { providerId: pickByVoice(modelListUnknown, service, voice) };
+    return selection(pickByVoice(modelListUnknown, service, voice));
   }
 
-  return { providerId: pickByVoice(eligible, service, voice), model };
+  return selection(pickByVoice(eligible, service, voice), model);
 }
 
 /**
  * Whether `err` justifies a single failover attempt to another eligible
  * provider: disconnects, request timeouts, and capability-mismatch
- * (`unsupported_service`) rejections qualify; other remote errors don't, so
+ * (unsupported service or unshared model) rejections qualify; other remote errors don't, so
  * real upstream failures aren't hidden behind a silent provider switch.
  * Exported for apps that own their transport (Pattern B) and implement the
  * retry loop themselves — keeps their policy identical to ConsumerClient's.
  */
 export function isFailoverEligible(err: unknown): boolean {
   if (!(err instanceof MistaiError)) return false;
+  const scope = remoteErrorScope(err);
+  if (scope === "authorization" || scope === "request") return false;
   if (err.code === "PROVIDER_DISCONNECTED") return true;
+  // A capability advertisement may have been withdrawn between selection and send.
+  if (err.code === "TOOLS_UNSUPPORTED") return true;
   if (err.code === "REQUEST_TIMEOUT" || err.code === "TTS_TIMEOUT" || err.code === "STT_TIMEOUT") return true;
-  // Capability mismatch (the peer never supported this service at all) is
-  // safe to retry elsewhere; other REMOTE_ERROR causes (upstream failures)
-  // are not retried so real errors aren't hidden behind a silent switch.
-  if (err.code === "REMOTE_ERROR" && err.details?.code === ERROR_CODE_UNSUPPORTED_SERVICE) return true;
-  return false;
+  // Provider-scoped rejections occur before inference. Preserve the legacy
+  // one-retry policy, including the old REMOTE_ERROR + details.code shape.
+  return scope === "provider";
 }
 
 export class ConsumerClient {
@@ -217,6 +262,7 @@ export class ConsumerClient {
   private currentStatus: ConsumerStatus = { phase: "idle" };
 
   private session: Session | null = null;
+  private joiningSession: Session | null = null;
   private joinPromise: Promise<Session> | null = null;
   private joinPromiseRoomId: string | null = null;
   private joinGeneration = 0;
@@ -262,8 +308,12 @@ export class ConsumerClient {
    */
   disconnect(): void {
     if (this.session) {
-      this.session.network.destroy();
+      this.closeSession(this.session);
       this.session = null;
+    }
+    if (this.joiningSession) {
+      this.closeSession(this.joiningSession);
+      this.joiningSession = null;
     }
     // Bump the generation so that any in-flight join (already past the point
     // where ensureSession could null it out here) is recognized as stale when
@@ -279,27 +329,60 @@ export class ConsumerClient {
   async requestChat(
     roomId: string,
     messages: ChatMessage[],
-    options: Pick<ConsumerRequestOptions, "model" | "reasoningEffort" | "onDelta"> = {},
+    options: ConsumerChatRequestOptions = {},
   ): Promise<string> {
-    const session = await this.ensureTrimmedSession(roomId);
+    const { signal, strictModel = this.options.strictModel ?? false, retry = this.options.retry ?? false } = options;
+    signal?.throwIfAborted();
+    const joining = this.ensureTrimmedSession(roomId);
+    // A join is shared by requests (and connect()), so cancel only this
+    // caller's wait rather than destroying the session for other callers.
+    const session = signal ? await this.waitForJoin(joining, signal) : await joining;
     const timeoutMs = this.effectiveChatTimeoutMs();
     // Tracks whether any output has already reached the caller: once a
     // stream has started, failing over to another provider would produce
     // duplicate/garbled output, so failover is only attempted before the
-    // first chunk arrives.
-    let receivedChunk = false;
+    // first chunk or completed tool calls reach the caller.
+    let receivedOutput = false;
     const onDelta = (delta: string, full: string) => {
-      receivedChunk = true;
+      receivedOutput = true;
       options.onDelta?.(delta, full);
     };
+    const toolCallback = options.onToolCalls;
+    const onToolCalls = toolCallback && ((calls: unknown[]) => {
+      receivedOutput = true;
+      toolCallback(calls);
+    });
     return this.requestWithFailover(
       session,
-      "chat",
+      requestUsesTools(messages, options) ? TOOLS_SERVICE : "chat",
       options.model,
       undefined,
-      (providerId, model) => session.consumer.request(providerId, messages, { model, reasoningEffort: options.reasoningEffort, onDelta, timeoutMs }),
-      () => !receivedChunk,
+      (providerId, model) => session.consumer.request(providerId, messages, { ...options, model, onDelta, onToolCalls, timeoutMs }),
+      () => retry && !receivedOutput,
+      signal,
+      strictModel,
     );
+  }
+
+  private waitForJoin(joining: Promise<Session>, signal: AbortSignal): Promise<Session> {
+    return new Promise((resolve, reject) => {
+      let finished = false;
+      const cleanup = () => {
+        if (finished) return;
+        finished = true;
+        signal.removeEventListener("abort", onAbort);
+      };
+      const onAbort = () => {
+        cleanup();
+        reject(signal.reason);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      joining.then(
+        (session) => { cleanup(); resolve(session); },
+        (err) => { cleanup(); reject(err); },
+      );
+      if (signal.aborted) onAbort();
+    });
   }
 
   /** Requests speech synthesis over the LLM Network room; resolves with the audio Blob. */
@@ -307,14 +390,30 @@ export class ConsumerClient {
     const session = await this.ensureTrimmedSession(roomId);
     return this.requestWithFailover(session, "tts", params.model, params.voice, (providerId, model) =>
       session.voiceConsumer.requestTts(providerId, { ...params, model }),
+
+      () => this.options.retry ?? false,
     );
   }
 
   /** Sends audio for transcription over the LLM Network room; resolves with the text. */
-  async requestStt(roomId: string, params: { audio: Blob; model?: string; fileName?: string }): Promise<string> {
+  async requestStt(roomId: string, params: { audio: Blob } & SttOptions): Promise<string> {
     const session = await this.ensureTrimmedSession(roomId);
-    return this.requestWithFailover(session, "stt", params.model, undefined, (providerId, model) =>
-      session.voiceConsumer.requestStt(providerId, params.audio, { model, fileName: params.fileName }),
+    const { audio, ...options } = params;
+    return this.requestWithFailover(session, "stt", options.model, undefined, (providerId, model) =>
+      session.voiceConsumer.requestStt(providerId, audio, { ...options, model }),
+
+      () => this.options.retry ?? false,
+    );
+  }
+
+  /** Requests the raw upstream transcription, accepting text-only replies from legacy peers. */
+  async requestSttRaw(roomId: string, params: { audio: Blob } & SttOptions): Promise<SttResult> {
+    const session = await this.ensureTrimmedSession(roomId);
+    const { audio, ...options } = params;
+    return this.requestWithFailover(session, "stt", options.model, undefined, (providerId, model) =>
+      session.voiceConsumer.requestSttRaw(providerId, audio, { ...options, model }),
+
+      () => this.options.retry ?? false,
     );
   }
 
@@ -344,14 +443,35 @@ export class ConsumerClient {
     voice: string | undefined,
     attempt: (providerId: string, model: string | undefined) => Promise<T>,
     canRetry: () => boolean = () => true,
+    signal?: AbortSignal,
+    strictModel = false,
   ): Promise<T> {
-    const first = await this.waitForEligibleProvider(session, service, model, voice);
+    let first = await this.waitForEligibleProvider(session, service, model, voice, signal, strictModel);
+    // Recheck strict selection against the latest advertisement after the
+    // asynchronous wait: a provider may have withdrawn its model meanwhile.
+    while (strictModel) {
+      const info = session.providers.get(first.providerId);
+      if (info && matchesProvider(info, service, model, true)) break;
+      first = await this.waitForEligibleProvider(session, service, model, voice, signal, strictModel);
+    }
+    signal?.throwIfAborted();
+    if (session.closed) throw new MistaiError("PROVIDER_DISCONNECTED", PROVIDER_DISCONNECTED_MESSAGE);
+    // Read before sending: a disconnect removes the provider from the table.
+    const metered = first.model !== undefined && session.providers.get(first.providerId)?.modelInfo?.[first.model]?.metered === true;
     try {
       return await attempt(first.providerId, first.model);
     } catch (err) {
-      if (!canRetry() || !isFailoverEligible(err)) throw err;
-      const retry = selectProvider(session.providers, service, model, voice, new Set([first.providerId]));
+      signal?.throwIfAborted();
+      if (session.closed || !canRetry() || !isFailoverEligible(err)) throw err;
+      // A metered model may already have been billed upstream; never resend.
+      if (metered) throw err;
+      const retry = selectProvider(session.providers, service, model, voice, new Set([first.providerId]), strictModel);
       if (!retry) throw err;
+      // A model_not_shared response must not silently turn an explicitly
+      // requested model into the default model of a legacy provider.
+      if (err instanceof MistaiError && (err.code === "MODEL_NOT_SHARED" || err.details?.code === "model_not_shared") &&
+          model !== undefined && retry.model !== model) throw err;
+      signal?.throwIfAborted();
       return attempt(retry.providerId, retry.model);
     }
   }
@@ -360,22 +480,52 @@ export class ConsumerClient {
     return new Promise((resolve, reject) => {
       const pendingSession: Session = {
         roomId,
+        closed: false,
         network: null as unknown as Network,
         consumer: null as unknown as ConsumerService,
         voiceConsumer: null as unknown as VoiceConsumerService,
         providers: new Map(),
         providerWaiters: [],
+        discoveryTimers: new Map(),
+        rejectJoin: reject,
       };
+      const discover = (peer: string, retry = false) => {
+        if (pendingSession.closed) return;
+        network.send(peer, { v: 1, type: "consumer_hello" });
+        if (retry) {
+          const old = pendingSession.discoveryTimers.get(peer);
+          if (old !== undefined) clearTimeout(old);
+          pendingSession.discoveryTimers.set(peer, setTimeout(() => {
+            pendingSession.discoveryTimers.delete(peer);
+            if (!pendingSession.closed && network.verifiedDid(peer)) discover(peer);
+          }, 250));
+        }
+      };
+      const auth = this.options.peerAuth;
 
       const network = new Network({
         createNode: this.options.createNode,
         nodeId: this.options.nodeId,
         nodeIdStorageKey: this.options.nodeIdStorageKey,
+        peerAuth: auth && {
+          ...auth,
+          onVerifiedChange: change => {
+            if (change.did && change.room === roomId) discover(change.node);
+            auth.onVerifiedChange?.(change);
+          },
+          onCapabilitySent: (peer, cap) => {
+            // Present has no acknowledgement. Re-discover, not re-run inference.
+            discover(peer, true);
+            auth.onCapabilitySent?.(peer, cap);
+          },
+        },
         callbacks: {
           onMessage: (fromId, msg) => {
+            if (pendingSession.closed) return;
             if (msg.type === "provider_hello") {
+              pendingSession.consumer.handleMessage(msg, fromId);
               const firstHello = !pendingSession.providers.has(fromId);
-              pendingSession.providers.set(fromId, { models: msg.models, voices: msg.voices, services: helloServices(msg) });
+              pendingSession.providers.set(fromId, { models: msg.models, modelInfo: msg.modelInfo, voices: msg.voices, services: helloServices(msg) });
               // Providers answer consumer_hello; acknowledge only once per connection.
               if (firstHello) network.send(fromId, { v: 1, type: "consumer_hello" });
               this.resolveProviderWaiters(pendingSession);
@@ -383,46 +533,63 @@ export class ConsumerClient {
               return;
             }
             if (msg.type === "tts_response" || msg.type === "stt_response" || msg.type === "voice_error") {
-              pendingSession.voiceConsumer.handleMessage(msg);
+              pendingSession.voiceConsumer.handleMessage(fromId, msg);
               return;
             }
-            pendingSession.consumer.handleMessage(msg);
+            pendingSession.consumer.handleMessage(msg, fromId);
           },
           // Re-announce to each newly connected peer: an initial broadcast can
           // be lost before the data channel opens, and providers answer
           // consumer_hello with provider_hello.
           onPeerConnected: (peerId) => {
+            if (pendingSession.closed) return;
             network.send(peerId, { v: 1, type: "consumer_hello" });
           },
           onPeerDisconnected: (peerId) => {
-            if (!pendingSession.providers.delete(peerId)) return;
+            const timer = pendingSession.discoveryTimers.get(peerId);
+            if (timer !== undefined) clearTimeout(timer);
+            pendingSession.discoveryTimers.delete(peerId);
+            const known = pendingSession.providers.delete(peerId);
             // Only the requests that were actually sent to this provider are
             // rejected now — other in-flight requests to other providers in
             // the table are left alone instead of being cancelled too.
             const err = new MistaiError("PROVIDER_DISCONNECTED", PROVIDER_DISCONNECTED_MESSAGE);
             pendingSession.voiceConsumer.rejectByProvider(peerId, err);
             pendingSession.consumer.rejectByProvider(peerId, err);
-            this.emitTableStatus(pendingSession);
+            if (known && !pendingSession.closed) this.emitTableStatus(pendingSession);
           },
         },
       });
       pendingSession.network = network;
+      this.joiningSession = pendingSession;
       pendingSession.consumer = new ConsumerService((toId, msg) => network.send(toId, msg));
-      pendingSession.voiceConsumer = new VoiceConsumerService((toId, msg) => network.send(toId, msg));
+      pendingSession.voiceConsumer = new VoiceConsumerService((toId, msg) => network.send(toId, msg), {
+        maxTtsTextChars: this.options.maxTtsTextChars,
+        maxAudioBase64Chars: this.options.maxAudioBase64Chars,
+        ttsRequestTimeoutMs: this.options.ttsRequestTimeoutMs,
+        sttRequestTimeoutMs: this.options.sttRequestTimeoutMs,
+      });
 
       network
         .join(roomId)
         .then(() => {
+          if (pendingSession.closed) throw new MistaiError("PROVIDER_DISCONNECTED", PROVIDER_DISCONNECTED_MESSAGE);
           // Announce presence to anyone already in the room so providers can
           // count/label us even before our first request.
           network.send(null, { v: 1, type: "consumer_hello" });
-          this.emitStatus({ phase: "searching" });
+          this.emitTableStatus(pendingSession);
+          pendingSession.rejectJoin = undefined;
           resolve(pendingSession);
         })
         .catch((err) => {
+          const wasClosed = pendingSession.closed;
+          pendingSession.rejectJoin = undefined;
+          this.closeSession(pendingSession);
           const message = err instanceof Error ? err.message : String(err);
-          this.emitStatus({ phase: "error", message, code: "JOIN_FAILED" });
+          if (!wasClosed) this.emitStatus({ phase: "error", message, code: "JOIN_FAILED" });
           reject(err instanceof Error ? err : new MistaiError("JOIN_FAILED", message));
+        }).finally(() => {
+          if (this.joiningSession === pendingSession) this.joiningSession = null;
         });
     });
   }
@@ -430,7 +597,7 @@ export class ConsumerClient {
   private async ensureSession(roomId: string): Promise<Session> {
     if (this.session && this.session.roomId === roomId) return this.session;
     if (this.session) {
-      this.session.network.destroy();
+      this.closeSession(this.session);
       this.session = null;
     }
     if (this.joinPromise && this.joinPromiseRoomId !== roomId) {
@@ -439,6 +606,8 @@ export class ConsumerClient {
       // down the connection instead of adopting it as the active session.
       this.joinPromise = null;
       this.joinPromiseRoomId = null;
+      if (this.joiningSession) this.closeSession(this.joiningSession);
+      this.joiningSession = null;
     }
     if (!this.joinPromise) {
       const generation = ++this.joinGeneration;
@@ -450,7 +619,7 @@ export class ConsumerClient {
             // A newer join (different roomId, or an explicit disconnect) has
             // superseded this one. Don't adopt it as the active session —
             // tear it down instead so the connection doesn't leak.
-            created.network.destroy();
+            this.closeSession(created);
             throw new Error("stale network join superseded");
           }
           this.session = created;
@@ -462,11 +631,29 @@ export class ConsumerClient {
           if (generation === this.joinGeneration) {
             this.joinPromise = null;
             this.joinPromiseRoomId = null;
+            if (this.currentStatus.phase === "joining") this.emitStatus({ phase: "error", message: err instanceof Error ? err.message : String(err), code: "JOIN_FAILED" });
           }
           throw err;
         });
     }
     return this.joinPromise;
+  }
+
+  private closeSession(session: Session): void {
+    if (session.closed) return;
+    session.closed = true;
+    for (const timer of session.discoveryTimers.values()) clearTimeout(timer);
+    session.discoveryTimers.clear();
+    const error = new MistaiError("PROVIDER_DISCONNECTED", PROVIDER_DISCONNECTED_MESSAGE);
+    session.rejectJoin?.(error);
+    session.rejectJoin = undefined;
+    // Clear candidates before rejecting requests so they cannot fail over
+    // using a room that is being torn down.
+    session.providers.clear();
+    session.consumer.rejectAll(error);
+    session.voiceConsumer.rejectAll(error);
+    for (const waiter of session.providerWaiters.splice(0)) waiter.reject(error);
+    session.network.destroy();
   }
 
   /** Emits the current connected/searching status computed from the provider table. */
@@ -479,25 +666,25 @@ export class ConsumerClient {
     const [firstId] = entries[0];
     const models = unionModels(entries);
     const voices = unionVoices(entries);
+    const modelInfo = mergeModelInfo(entries.map(([nodeId, info]) => ({ nodeId, modelInfo: info.modelInfo })));
     this.emitStatus({
       phase: "connected",
       providerId: firstId,
       ...(models !== undefined ? { models } : {}),
+      ...(Object.keys(modelInfo).length > 0 ? { modelInfo } : {}),
       ...(voices !== undefined ? { voices } : {}),
-      providers: entries.map(([id, info]) => ({ id, models: info.models, voices: info.voices, services: info.services })),
+      providers: entries.map(([id, info]) => ({ id, models: info.models, voices: info.voices, services: info.services,
+        ...(info.modelInfo !== undefined ? { modelInfo: info.modelInfo } : {}) })),
     });
   }
 
   /** Resolves any pending waitForEligibleProvider() calls the updated table can now satisfy. */
   private resolveProviderWaiters(session: Session): void {
     if (session.providerWaiters.length === 0) return;
-    const remaining: ProviderWaiter[] = [];
-    for (const waiter of session.providerWaiters) {
-      const selection = selectProvider(session.providers, waiter.service, waiter.model, waiter.voice);
+    for (const waiter of [...session.providerWaiters]) {
+      const selection = selectProvider(session.providers, waiter.service, waiter.model, waiter.voice, undefined, waiter.strictModel);
       if (selection) waiter.resolve(selection);
-      else remaining.push(waiter);
     }
-    session.providerWaiters = remaining;
   }
 
   /** Resolves immediately if an eligible provider already exists, otherwise waits for one. */
@@ -506,8 +693,12 @@ export class ConsumerClient {
     service: ServiceName,
     model: string | undefined,
     voice: string | undefined,
+    signal?: AbortSignal,
+    strictModel = false,
   ): Promise<ProviderSelection> {
-    const immediate = selectProvider(session.providers, service, model, voice);
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    if (session.closed) return Promise.reject(new MistaiError("PROVIDER_DISCONNECTED", PROVIDER_DISCONNECTED_MESSAGE));
+    const immediate = selectProvider(session.providers, service, model, voice, undefined, strictModel);
     if (immediate) return Promise.resolve(immediate);
 
     // Only drop to "searching" if the table is empty — if other providers
@@ -518,22 +709,46 @@ export class ConsumerClient {
     const timeoutMs = this.options.providerWaitTimeoutMs ?? DEFAULT_PROVIDER_WAIT_TIMEOUT_MS;
     return new Promise((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout>;
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        const index = session.providerWaiters.indexOf(waiter);
+        if (index >= 0) session.providerWaiters.splice(index, 1);
+      };
+      const onAbort = () => {
+        cleanup();
+        reject(signal?.reason);
+      };
       const waiter: ProviderWaiter = {
         service,
         model,
         voice,
+        strictModel,
         resolve: (selection) => {
-          clearTimeout(timer);
+          cleanup();
           resolve(selection);
+        },
+        reject: (err) => {
+          cleanup();
+          reject(err);
         },
       };
       timer = setTimeout(() => {
-        const index = session.providerWaiters.indexOf(waiter);
-        if (index >= 0) session.providerWaiters.splice(index, 1);
-        this.emitStatus({ phase: "error", message: PROVIDER_NOT_FOUND_MESSAGE, code: "PROVIDER_NOT_FOUND" });
-        reject(new MistaiError("PROVIDER_NOT_FOUND", PROVIDER_NOT_FOUND_MESSAGE));
+        const message = service === TOOLS_SERVICE ? "No tool-capable provider found on the LLM Network." : PROVIDER_NOT_FOUND_MESSAGE;
+        const code = service === TOOLS_SERVICE ? "TOOLS_UNSUPPORTED" : "PROVIDER_NOT_FOUND";
+        waiter.reject(new MistaiError(code, message));
+        this.emitStatus({ phase: "error", message, code });
       }, timeoutMs);
       session.providerWaiters.push(waiter);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (signal?.aborted) onAbort();
+      else if (session.closed) waiter.reject(new MistaiError("PROVIDER_DISCONNECTED", PROVIDER_DISCONNECTED_MESSAGE));
+      else {
+        // Status listeners may synchronously announce a provider while we
+        // are entering the wait, before this waiter was registered.
+        const selection = selectProvider(session.providers, service, model, voice, undefined, strictModel);
+        if (selection) waiter.resolve(selection);
+      }
     });
   }
 }

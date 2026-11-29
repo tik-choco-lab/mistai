@@ -3,6 +3,7 @@ import { RoomProviderService, type RoomProviderOptions, type RoomProviderState, 
 import { getRoomConsumers } from '../rooms.js';
 import { resolveModelExact, providerKind, roomIdFromBaseUrl, type ModelRefV1 } from '../llm-config.js';
 import { defaultVoiceListFetcher } from '../voice-list.js';
+import { stableStringify } from '../identity/stableStringify.js';
 const results = new Map<string, RoomProviderState>();
 const listeners = new Set<() => void>();
 export interface UseRoomProvidersOptions extends RoomProviderOptions {
@@ -27,8 +28,9 @@ export function useRoomProviders(options: UseRoomProvidersOptions): Record<strin
     };
     sync(); const stop = manager.subscribe(sync);
     return () => { stop(); manager.destroy(); owned.current.forEach(id => results.delete(id)); listeners.forEach(fn => fn()); service.current = undefined; };
-  }, [options.consumers]);
-  useEffect(() => { service.current?.update({ ...options, fetchVoices }); }, [options.config, options.roomProvide, options.reasoningEffort, options.maxLogEntries, fetchVoices]);
+  }, [options.consumers, options.usageMeter]);
+  const policyKey = stableStringify(options.authorizationPolicy ?? null);
+  useEffect(() => { service.current?.update({ ...latest.current, fetchVoices }); }, [options.config, options.roomProvide, options.reasoningEffort, options.maxLogEntries, policyKey, options.usageMeter, fetchVoices]);
   const refsKey = JSON.stringify(options.taskRefs ?? []);
   useEffect(() => {
     const config = options.config, rooms = options.consumers ?? getRoomConsumers();

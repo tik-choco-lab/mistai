@@ -36,6 +36,10 @@
       "types": "./dist/identity/index.d.ts",
       "default": "./dist/identity/index.js"
     },
+    "./service-api": {
+      "types": "./dist/service-api/index.d.ts",
+      "default": "./dist/service-api/index.js"
+    },
     "./ui.css": "./dist/preact/ui.css"
   },
   "files": [

@@ -3,10 +3,10 @@ import { useEffect, useRef, useState } from 'preact/hooks'
 import { useSettingsI18n } from './i18n.js'
 import { useNetworkConsumerStatusWithTimestamp } from './hooks.js'
 import type { LlmProviderV1, ModelRefV1 } from '../llm-config.js'
-import { isNetworkProviderBaseUrl, roomIdFromBaseUrl } from '../llm-config.js'
+import { isNetworkProviderBaseUrl, providerModelInfo, roomIdFromBaseUrl } from '../llm-config.js'
 import { useLlmEnvironment } from './environment.js'
 import type { ProviderSettings, RoomProvide } from './types.js'
-import { matchesModelQuery, sameModel } from './ModelPicker.js'
+import { matchesModelQuery, sameModel, MeteredBadge } from './ModelPicker.js'
 import { ModelFetchState, ModelRefreshButton } from './ModelFetchState.js'
 import { useRoomProviderResult } from './room-providers.js'
 import { useAnimatedItems } from './SettingsMotion.js'
@@ -69,7 +69,7 @@ export function SharingPanel({ settings, onSetRoomProvide, onAddProvider, onUpda
           {models.map(model => {
             const ref = { providerId: provider.id, model }
             return <div class="sharing-model-row" key={model} data-provider-id={provider.id} data-model={model} data-shared={isShared(ref)}>
-              <span class="sharing-model-name">{model}</span>
+              <span class="sharing-model-name">{model} <MeteredBadge info={providerModelInfo(provider, model)} /></span>
               <div class="sharing-model-chips">{rooms.map(room => {
                 const provide = provideFor(room.id)
                 const checked = provide.shared.some(value => sameModel(value, ref))

@@ -1,6 +1,7 @@
 import { defineMessages } from './types.js'
 export const modelMessages = defineMessages({
   en: {
+    'models-metered': 'Metered',
     'connection-base-url': 'Base URL', 'connection-api-key': 'API key',
     'connection-phase-idle': 'Not connected', 'connection-phase-joining': 'Joining the room...', 'connection-phase-searching': 'Searching for a provider...', 'connection-phase-connected': 'Connected to a provider', 'connection-phase-error': 'Error',
     'models-all': 'All', 'models-sources': 'Sources', 'models-list': 'Models',
@@ -25,6 +26,7 @@ export const modelMessages = defineMessages({
     'provider-add': 'Add connection', 'provider-cancel': 'Cancel',
   },
   ja: {
+    'models-metered': '従量課金',
     'connection-base-url': 'Base URL', 'connection-api-key': 'API キー',
     'connection-phase-idle': '未接続', 'connection-phase-joining': 'Room に接続中...', 'connection-phase-searching': 'プロバイダーを探索中...', 'connection-phase-connected': 'プロバイダーに接続済み', 'connection-phase-error': 'エラー',
     'models-all': 'すべて', 'models-sources': '接続元', 'models-list': 'モデル',
@@ -49,6 +51,7 @@ export const modelMessages = defineMessages({
     'provider-add': '接続先を追加', 'provider-cancel': 'キャンセル',
   },
   'zh-CN': {
+    'models-metered': '按量计费',
     'connection-base-url': 'Base URL', 'connection-api-key': 'API 密钥',
     'connection-phase-idle': '未连接', 'connection-phase-joining': '正在加入房间…', 'connection-phase-searching': '正在寻找模型提供方…', 'connection-phase-connected': '已连接模型提供方', 'connection-phase-error': '错误',
     'models-all': '全部', 'models-sources': '来源', 'models-list': '模型',
@@ -73,6 +76,7 @@ export const modelMessages = defineMessages({
     'provider-add': '添加连接', 'provider-cancel': '取消',
   },
   'zh-TW': {
+    'models-metered': '按量計費',
     'connection-base-url': 'Base URL', 'connection-api-key': 'API 金鑰',
     'connection-phase-idle': '未連線', 'connection-phase-joining': '正在加入房間…', 'connection-phase-searching': '正在尋找模型提供者…', 'connection-phase-connected': '已連線模型提供者', 'connection-phase-error': '錯誤',
     'models-all': '全部', 'models-sources': '來源', 'models-list': '模型',

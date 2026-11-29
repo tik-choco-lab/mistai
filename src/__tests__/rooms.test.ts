@@ -1,11 +1,11 @@
 import { beforeEach, afterEach, expect, it, vi } from 'vitest';
 import { createSharedNodeScope } from '../shared-node.js';
-import { createRoomConsumers, getRoomConsumers, releaseRoomConsumersForCatalog } from '../rooms.js';
-import { RoomProviderService, inboundTarget, resolveSharedTargets, roomOaiUpstream, type VoiceListFetcher } from '../room-provider.js';
+import { createRoomConsumers, getRoomConsumers, releaseRoomConsumersForCatalog, requestRoomSttRaw } from '../rooms.js';
+import { RoomProviderService, inboundTarget, resolveSharedTargets, roomOaiUpstream, ROOM_OAI_SERVICES, type VoiceListFetcher } from '../room-provider.js';
 import { emptyLlmConfig, createProvider, patchProvider, createRoomProvider, saveLlmConfig, resolveVoice, createMemoryLlmConfigStore } from '../llm-config.js';
 import { createModelCatalog } from '../model-catalog.js';
 import { EVENT_RAW } from '../node.js';
-import { encode } from '../protocol.js';
+import { encode, type SttRequestMsg } from '../protocol.js';
 import { FakeMistNode, flushMicrotasks } from './fake-node.js';
 beforeEach(()=>{const map=new Map<string,string>();vi.stubGlobal('localStorage',{getItem:(k:string)=>map.get(k)??null,setItem:(k:string,v:string)=>map.set(k,v)});});
 afterEach(()=>vi.unstubAllGlobals());
@@ -20,14 +20,122 @@ it('room consumers write advertised models to the supplied catalog and inherit T
   const client = rooms.roomConsumer('team');
   try {
     await client.connect('team');
-    node.emit(EVENT_RAW, 'provider', encode({ v: 1, type: 'provider_hello', models: ['room-model'], services: ['tts'] }), 'team');
+    node.emit(EVENT_RAW, 'provider', encode({ v: 1, type: 'provider_hello', models: ['room-model'], modelInfo: { 'room-model': { kind: 'speech', metered: true } }, services: ['tts'] }), 'team');
     expect(store.get()?.providers.find(p => p.id === room.id)?.models).toEqual(['room-model']);
     expect(catalog.status(room.id)?.phase).toBe('ok');
+    expect(catalog.getModelInfo(room.id, 'room-model')).toEqual({ kind: 'speech', metered: true });
     expect(get).not.toHaveBeenCalled(); expect(set).not.toHaveBeenCalled();
     const request = vi.spyOn(client, 'requestTts').mockResolvedValue(new Blob());
-    await rooms.requestRoomTts('team', { text: 'hello' });
-    expect(request).toHaveBeenCalledWith('team', { text: 'hello', speed: 1.5 });
+    await rooms.requestRoomTts('team', { text: 'hello', extra: { instructions: 'softly' } });
+    expect(request).toHaveBeenCalledWith('team', { text: 'hello', speed: 1.5, extra: { instructions: 'softly' } });
   } finally { rooms.disconnectRoom('team'); }
+});
+
+it('room STT helpers retain ordered extras and the raw/text return contracts', async () => {
+  const node = new FakeMistNode('consumer'), rooms = createRoomConsumers(createSharedNodeScope(() => node));
+  const audio = new Blob(['audio'], { type: 'audio/wav' });
+  const extra: [string, string][] = [['response_format', 'text'], ['include[]', 'a'], ['include[]', 'b']];
+  try {
+    await rooms.roomConsumer('team').connect('team');
+    node.emit(EVENT_RAW, 'provider', encode({ v: 1, type: 'provider_hello', services: ['stt'] }), 'team');
+    const result = requestRoomSttRaw(' team ', { audio, fileName: 'clip.wav', extra });
+    await flushMicrotasks();
+    const req = node.sentMessages().find(s => s.msg?.type === 'stt_request')!.msg as SttRequestMsg;
+    expect(req).toMatchObject({ extra, fileName: 'clip.wav' });
+    node.emit(EVENT_RAW, 'provider', encode({ v: 1, type: 'stt_response', id: req.id, text: '', raw: { seq: 0, data: 'YQ==', last: true, contentType: 'text/plain' } }), 'team');
+    expect(await result).toEqual({ body: new Uint8Array([97]), contentType: 'text/plain' });
+    const legacy = rooms.requestRoomStt('team', { audio });
+    await flushMicrotasks();
+    const legacyReq = node.sentMessages().filter(s => s.msg?.type === 'stt_request').at(-1)!.msg as SttRequestMsg;
+    expect(legacyReq).not.toHaveProperty('extra');
+    node.emit(EVENT_RAW, 'provider', encode({ v: 1, type: 'stt_response', id: legacyReq.id, text: 'legacy' }), 'team');
+    await expect(legacy).resolves.toBe('legacy');
+  } finally { rooms.disconnectRoom('team'); }
+});
+
+it('room provider advertises metadata only for resolved shared models and rebroadcasts changes', async () => {
+  const { config, a, b, room, shared } = setup();
+  patchProvider(config, a, { models: ['raw', 'private'], modelInfo: { raw: { kind: 'chat' }, private: { kind: 'image' } } });
+  patchProvider(config, b, { modelInfo: { raw: { kind: 'video', metered: true } } });
+  const node = new FakeMistNode('provider'), consumers = createRoomConsumers(createSharedNodeScope(() => node));
+  const options = { config, consumers, roomProvide: { [room.id]: { enabled: true, shared } } };
+  const manager = new RoomProviderService(options);
+  const hello = () => node.sentMessages().filter(s => s.msg?.type === 'provider_hello').at(-1)?.msg;
+  try {
+    await flushMicrotasks();
+    expect(hello()).toMatchObject({ models: ['raw'], modelInfo: { raw: { kind: 'video', metered: true } } });
+    expect(hello()).not.toHaveProperty('modelInfo.private');
+    patchProvider(config, b, { enabled: false });
+    manager.update(options);
+    expect(hello()).toMatchObject({ models: ['raw'], modelInfo: { raw: { kind: 'chat' } } });
+    expect(hello()).not.toHaveProperty('modelInfo.raw.metered');
+    patchProvider(config, a, { modelInfo: {} });
+    manager.update(options);
+    expect(hello()).not.toHaveProperty('modelInfo');
+  } finally { manager.destroy(); }
+});
+
+it('room provider uses the HTTP adapters for raw and legacy STT, and resolves TTS before merging extra', async () => {
+  const { config, a, room } = setup();
+  config.tts = { providerId: a, model: 'speech', voice: 'default', speed: 1.25 };
+  config.stt = { providerId: a, model: 'whisper' };
+  const node = new FakeMistNode('provider'), consumers = createRoomConsumers(createSharedNodeScope(() => node));
+  const fetchFn = vi.fn(async (url: string, init: RequestInit) => {
+    if (url.endsWith('/audio/speech')) return new Response('audio', { headers: { 'content-type': 'audio/wav' } });
+    const form = init.body as FormData;
+    return form.get('response_format') === 'srt'
+      ? new Response('abc', { headers: { 'content-type': 'text/plain; charset=utf-8' } })
+      : new Response('{"text":"legacy"}', { headers: { 'content-type': 'application/json' } });
+  });
+  vi.stubGlobal('fetch', fetchFn);
+  const manager = new RoomProviderService({ config, consumers, roomProvide: { [room.id]: { enabled: true, shared: [] } }, fetchVoices: async () => Array.from({ length: 80 }, (_, i) => `voice-${i}`) });
+  try {
+    await flushMicrotasks();
+    expect(node.sentMessages().filter(s => s.msg?.type === 'provider_hello').at(-1)?.msg).toMatchObject({ voices: Array.from({ length: 64 }, (_, i) => `voice-${i}`) });
+    node.emit(EVENT_RAW, 'consumer', encode({ v: 1, type: 'tts_request', id: 'speech', text: 'hello', model: 'ignored', voice: 'selected', extra: { model: 'ignored', input: 'ignored', voice: { id: 'custom' }, instructions: 'softly', speed: 4 } }), 'team');
+    await vi.waitFor(() => expect(node.sentMessages().some(s => s.msg?.type === 'tts_response' && s.msg.id === 'speech')).toBe(true));
+    expect(JSON.parse(fetchFn.mock.calls[0][1].body as string)).toEqual({ model: 'speech', input: 'hello', voice: { id: 'custom' }, instructions: 'softly', speed: 1.25, response_format: 'mp3' });
+    expect(fetchFn.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
+    const extra: [string, string][] = [['response_format', 'srt'], ['include[]', 'a'], ['include[]', 'b']];
+    node.emit(EVENT_RAW, 'consumer', encode({ v: 1, type: 'stt_request', id: 'raw', seq: 0, last: true, data: 'YQ==', mime: 'audio/wav', model: 'ignored', fileName: 'clip.wav', extra }), 'team');
+    await vi.waitFor(() => expect(node.sentMessages().find(s => s.msg?.type === 'stt_response' && s.msg.id === 'raw')?.msg).toMatchObject({ text: '', raw: { seq: 0, last: true, data: 'YWJj', contentType: 'text/plain; charset=utf-8' } }));
+    const form = fetchFn.mock.calls[1][1].body as FormData;
+    expect(form.get('model')).toBe('whisper');
+    expect((form.get('file') as File).name).toBe('clip.wav');
+    expect([...form.entries()].slice(2)).toEqual(extra);
+    expect(fetchFn.mock.calls[1][1].signal).toBeInstanceOf(AbortSignal);
+    node.emit(EVENT_RAW, 'consumer', encode({ v: 1, type: 'stt_request', id: 'legacy', seq: 0, last: true, data: 'YQ==', mime: 'audio/wav' }), 'team');
+    await vi.waitFor(() => expect(node.sentMessages().find(s => s.msg?.type === 'stt_response' && s.msg.id === 'legacy')?.msg).toEqual({ v: 1, type: 'stt_response', id: 'legacy', text: 'legacy' }));
+  } finally { manager.destroy(); }
+});
+
+it('room provider enforces one inference limiter across chat and voice', async () => {
+  const { config, a, room, shared } = setup();
+  config.tts = { providerId: a, model: 'speech' };
+  const node = new FakeMistNode('provider'), consumers = createRoomConsumers(createSharedNodeScope(() => node));
+  const pending: { url: string; resolve: (response: Response) => void }[] = [];
+  const fetchFn = vi.fn((url: string) => new Promise<Response>(resolve => pending.push({ url, resolve })));
+  vi.stubGlobal('fetch', fetchFn);
+  const manager = new RoomProviderService({ config, consumers, roomProvide: { [room.id]: { enabled: true, shared } }, fetchVoices: async () => [] });
+  const chat = (id: string) => node.emit(EVENT_RAW, 'consumer', encode({ v: 1, type: 'llm_request', id, model: 'raw', messages: [{ role: 'user', content: 'hi' }] }), 'team');
+  const speech = (id: string) => node.emit(EVENT_RAW, 'consumer', encode({ v: 1, type: 'tts_request', id, text: 'hello' }), 'team');
+  const release = () => pending.splice(0).forEach(({ url, resolve }) => resolve(url.endsWith('/audio/speech')
+    ? new Response('audio', { headers: { 'content-type': 'audio/wav' } })
+    : new Response('{"choices":[{"message":{"content":"ok"}}]}', { headers: { 'content-type': 'application/json' } })));
+  try {
+    await flushMicrotasks();
+    chat('chat'); speech('voice'); chat('blocked'); speech('blocked-voice');
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+    expect(node.sentMessages().filter(s => s.msg?.type === 'llm_error' || s.msg?.type === 'voice_error').map(s => s.msg)).toMatchObject([
+      { type: 'llm_error', id: 'blocked', code: 'request_rejected' }, { type: 'voice_error', id: 'blocked-voice' },
+    ]);
+    release();
+    await vi.waitFor(() => expect(node.sentMessages().filter(s => s.msg?.type === 'llm_response_done' || s.msg?.type === 'tts_response')).toHaveLength(2));
+    chat('next');
+    expect(fetchFn).toHaveBeenCalledTimes(3);
+    release();
+    await vi.waitFor(() => expect(node.sentMessages().some(s => s.msg?.type === 'llm_response_done' && s.msg.id === 'next')).toBe(true));
+  } finally { release(); manager.destroy(); }
 });
 
 it('private catalog discovery reuses the shared node and releases only its own room handle', async () => {
@@ -170,7 +278,7 @@ it('room provider forwards speech hints, defaults omitted/invalid speed, and rep
       await vi.waitFor(() => expect(node.sentMessages().find(sent => sent.msg?.type === 'tts_response' && sent.msg.id === id)).toBeDefined());
       const [url, init] = fetchFn.mock.calls.filter(([url]) => url.endsWith('/audio/speech')).at(-1)! as unknown as [string, RequestInit];
       expect(url).toBe('https://a.test/v1/audio/speech');
-      expect(JSON.parse(init.body as string)).toEqual({ model: 'speech', input: 'hello', voice: 'alloy', speed: index === 0 ? 2 : 1.25, ...(index === 0 ? { response_format: 'opus' } : {}) });
+      expect(JSON.parse(init.body as string)).toEqual({ model: 'speech', input: 'hello', voice: 'alloy', speed: index === 0 ? 2 : 1.25, response_format: index === 0 ? 'opus' : 'mp3' });
       expect(node.sentMessages().find(sent => sent.msg?.type === 'tts_response' && sent.msg.id === id)?.msg).toMatchObject({ mime: 'audio/wav' });
     }
     delete config.tts.speed;
@@ -196,7 +304,7 @@ it('oai tunnel enforces the same allowlist, model rules and removes temperature'
 it('provides independently in two rooms, rebroadcasts raw ids without rejoining, and emits model_not_shared on wire',async()=>{
   const {config,a,b,room,shared}=setup(),room2=createRoomProvider(config,{roomId:'other'}),node=new FakeMistNode('peer'),consumers=createRoomConsumers(createSharedNodeScope(()=>node));
   const roomProvide={ [room.id]:{enabled:true,shared},[room2.id]:{enabled:true,shared:[{providerId:a,model:'second'}]} };
-  const manager=new RoomProviderService({config,roomProvide,consumers});await flushMicrotasks();expect(Object.values(manager.states).map(s=>s.status)).toEqual(['connected','connected']);expect(node.joinedRooms).toEqual(['team','other']);const hellos=node.sentMessages().filter(s=>s.msg?.type==='provider_hello').map(s=>s.msg);expect(hellos).toMatchObject([{models:['raw'],services:['chat','oai']},{models:['second'],services:['chat','oai']}]);
+  const manager=new RoomProviderService({config,roomProvide,consumers});await flushMicrotasks();expect(Object.values(manager.states).map(s=>s.status)).toEqual(['connected','connected']);expect(node.joinedRooms).toEqual(['team','other']);const hellos=node.sentMessages().filter(s=>s.msg?.type==='provider_hello').map(s=>s.msg);expect(hellos).toMatchObject([{models:['raw'],services:['chat',...ROOM_OAI_SERVICES]},{models:['second'],services:['chat',...ROOM_OAI_SERVICES]}]);
   node.emit(EVENT_RAW,'remote',encode({v:1,type:'llm_request',id:'bad',model:'unknown',messages:[{role:'user',content:'hi'}]}),'team');await flushMicrotasks();expect(node.sentMessages().find(s=>s.msg?.type==='llm_error')?.msg).toMatchObject({code:'model_not_shared'});
   const next={...roomProvide,[room.id]:{enabled:true,shared:[{providerId:b,model:'changed'}]}};manager.update({config,roomProvide:next,consumers});expect(node.joinedRooms).toEqual(['team','other']);expect(node.sentMessages().at(-1)?.msg).toMatchObject({type:'provider_hello',models:['changed']});patchProvider(config,room.id,{enabled:false});manager.update({config,roomProvide:next,consumers});expect(node.leftRooms).toEqual(['team']);expect(Object.keys(manager.states)).toEqual([room2.id]);manager.destroy();expect(node.leftRooms).toEqual(['team','other']);
 });

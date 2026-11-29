@@ -1,4 +1,4 @@
-# API reference (0.9.1)
+# API reference (0.11.0-beta.2)
 
 The [complete exported value/type list](exports.md) is generated from the public
 TypeScript entry points. See [README](../README.md) for usage and migration notes.
@@ -9,14 +9,15 @@ TypeScript entry points. See [README](../README.md) for usage and migration note
 | `@tik-choco/mistai/preact` | Settings, pickers, room/config/catalog hooks, status and log components |
 | `@tik-choco/mistai/dom` | Imperative settings UI for DOM, React, Vue and other non-Preact hosts |
 | `@tik-choco/mistai/llm-config` | Shared v1 configuration, injectable storage, resolution, CRUD and migration |
-| `@tik-choco/mistai/identity` | DID keys, delegation chains, storage and pairing |
+| `@tik-choco/mistai/identity` | DID keys, peer authentication, signed capabilities, delegation chains, storage and pairing |
+| `@tik-choco/mistai/service-api` | Server-side mistl HTTP management and usage client |
 | `@tik-choco/mistai/ui.css` | Settings and status styles, theme/motion tokens |
 
 ## Core
 
 Existing protocol (`encode` / `decode`), consumer/provider services,
 `ConsumerClient`, `Network`, voice services, OpenAI client and tunnel remain
-available. `streamChatCompletion(config, messages, onDelta?, fetchFn?)` sends
+available. `streamChatCompletion(config, messages, onDelta?, fetchFn?, toolOptions?)` sends
 `reasoning_effort` when configured, including explicit `none`; it never sends
 temperature. `fetchModels` and `fetchVoices` discover HTTP catalogs.
 
@@ -27,7 +28,7 @@ New model catalog:
   changes before fetching. One request per provider, successful-fetch throttle
   of 10 seconds, disabled-provider exclusion and superseded-connection guards.
 - `revalidateProviderModels()`, `modelFetchStatus(idOrProvider)`,
-  `subscribeModelFetchStatus(cb)`, `cacheRoomModels(roomId, models)`.
+  `subscribeModelFetchStatus(cb)`, `cacheRoomModels(roomId, models, modelInfo?)`.
 - `createModelCatalog(options?: ModelCatalogOptions): ModelCatalog` creates an
   independent catalog (cache writes, status, in-flight requests and listeners).
   `ModelCatalogOptions` accepts `store?: LlmConfigStore` and
@@ -47,7 +48,9 @@ interface ModelCatalog {
   revalidate(): Promise<void>
   status(input: string | LlmProviderV1): ModelFetchStatus | undefined
   subscribeStatus(cb: () => void): () => void
-  cacheRoomModels(room: string, models: string[]): void
+  getModelInfo(ref: ModelRefV1): ModelInfo | undefined
+  getModelInfo(input: string | LlmProviderV1, model: string): ModelInfo | undefined
+  cacheRoomModels(room: string, models: string[], modelInfo?: Readonly<Record<string, ModelInfo>>): void
 }
 ```
 
@@ -58,6 +61,19 @@ in-flight requests are deduplicated; obsolete connection results are discarded.
 An injected fetcher starts synchronously, and a new connection supersedes an
 old in-flight fetch rather than waiting for it. Room discovery still uses the
 Room consumer rather than the HTTP fetcher.
+
+`ProviderHelloMsg.modelInfo`, `ProviderSelection.modelInfo` and the connected
+`ConsumerStatus` (both per-provider and aggregated) expose optional model metadata.
+`ModelInfo = { kind?: string; metered?: boolean }`: kinds are an open set, e.g.
+`chat`, `image`, `music`, `video`, `speech`, `3d`. The first valid kind in
+ascending peer-ID order wins when merging; `metered` is true if any peer
+advertises true. It is informational, not a price quote or authorization.
+`LlmProviderV1.modelInfo` stores metadata by model ID. Room catalog refreshes
+replace metadata for live models while retaining offline cached models; discovery
+is not proof of current availability. HTTP `fetchModels` still returns strings.
+Use `catalog.getModelInfo(ref)`, `providerModelInfo(provider, model)`, and
+`isChatModel(info)` for pickers (missing kind is treated as legacy chat;
+non-chat kinds are excluded from chat-only pickers).
 
 New room consumers:
 
@@ -82,24 +98,30 @@ New room consumers:
   explicit catalog can call the release helper themselves.
 - `requestRoomChat(roomId: string, messages: ChatMessage[], options?: RoomChatOptions): Promise<string>`:
   the helper apps should use for streaming room chat. Options are
-  `{ model?: string; reasoningEffort?: string; onDelta?: (delta: string, full: string) => void }`.
+  `{ model?: string; reasoningEffort?: string; signal?: AbortSignal; onDelta?: (delta: string, full: string) => void }`
+  plus the optional tool fields/callback described below.
   Sends `llm_request`; invokes `onDelta` with each fragment and accumulated text,
   then resolves with the full reply. The scoped method has the same API.
   Legacy positional `(roomId, messages, model?, onDelta?)` calls still work.
-- `requestRoomTts(roomId, { text, model?, voice?, lang? })`.
-- `requestRoomStt(roomId, { audio, model?, fileName? })`.
+- `requestRoomTts(roomId, { text, model?, voice?, lang?, speed?, responseFormat?, extra? })`.
+- `requestRoomStt(roomId, { audio, model?, fileName?, extra? })`.
+- `requestRoomSttRaw(roomId, { audio, model?, fileName?, extra? })` returns `SttResult`.
 - `requestRoomOpenAi(roomId, { path, method?, contentType?, body? })`.
+- `requestRoomBytes` / `requestRoomStream` use the same per-room tunnel as
+  `requestRoomOpenAi`. The scoped equivalents are `rooms.requestBytes` and
+  `rooms.requestStream`. `createRoomMediaJob`, `getRoomJob`, `listRoomJobs`,
+  `deleteRoomJob`, `downloadRoomJob` delegate to that tunnel's pinned job API.
 
-**Routing rule: room chat -> `llm_request` (streaming); oai tunnel only for
-vision/OCR image content parts, `/models`, `/embeddings`.** Use the chat helper
-with the task's effort rather than tunneling text chat to preserve effort.
+**Routing rule: use `llm_request` for typed text chat (including task effort
+and tools); use the OAI tunnel for raw OpenAI-shaped requests, multimodal
+inputs and media endpoints.** Raw SSE has separate capability negotiation.
 
 `ConsumerClient.requestChat(roomId, messages, { model?, reasoningEffort?, onDelta? })`
 and `ConsumerService.request(providerId, messages, { model?, reasoningEffort?, onDelta?, timeoutMs? })`
 send optional `llm_request.reasoning_effort`. Wire v1 is unchanged. Known values
 are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; all strings,
 including unknown future values, pass through unchanged. Invalid non-string
-wire values drop only the optional field. A present value overrides the provider
+wire values reject the message. A present value overrides the provider
 default; an omitted value uses the default. Old providers ignore the field and
 keep streaming, but cannot apply the requested effort.
 
@@ -111,12 +133,160 @@ const answer = await requestRoomChat(roomId, messages, {
 })
 ```
 
+### Chat request control (Issue #2)
+
+`ConsumerClient.requestChat(roomId, messages, options?: ConsumerChatRequestOptions)`
+still resolves to `Promise<string>`. In addition to the existing model, effort,
+delta and tool options:
+
+- `signal?: AbortSignal` aborts only this caller's request (including joining,
+  waiting for discovery, and receiving chunks). It rejects with `signal.reason`,
+  removes local request state and does not disconnect shared sessions or cancel
+  inference already sent to a remote provider. Also supported by the lower-level
+  `ConsumerService.request` and Room chat helper.
+- `strictModel?: boolean` (default false) requires an explicitly advertised
+  match for a named model; omitted or empty model lists are not candidates.
+  Discovery waits for an eligible provider rather than falling back to a default.
+- `retry?: boolean` (default **false**, matching mistl's "no automatic failover")
+  opts in to at most one failover before output (text or tool calls). Timeouts do
+  not prove that inference did not run, so a resent request may be billed twice;
+  models advertised with `modelInfo.metered` are never resent. Authorization and
+  request-scoped failures are never failover candidates. The client default also
+  applies to TTS/STT requests.
+
+`strictModel` and `retry` also work through `RoomChatOptions` and can be set as
+`ConsumerClientOptions` defaults;
+individual requests override them. `requestTimeoutMs` defaults to 120 s for
+chat (reset by chunks); `0` disables the response timeout. Discovery has a
+separate `providerWaitTimeoutMs` (10 s by default, Room wrapper 30 s).
+
+```ts
+const controller = new AbortController()
+const answer = await client.requestChat(roomId, messages, {
+  model: 'my-model', strictModel: true, retry: true,
+  signal: controller.signal, onDelta: (_, full) => updateReply(full),
+})
+```
+
+### Tool calling
+
+`ConsumerClient.requestChat`, `ConsumerService.request`, and `requestRoomChat`
+(including scoped Room helpers) accept optional `ToolCallOptions` alongside their
+existing options. `streamChatCompletion` accepts the same options as its fifth
+argument, leaving the fourth `fetchFn` argument and `Promise<string>` unchanged.
+
+```ts
+interface ToolOptions {
+  tools?: unknown[]
+  tool_choice?: string | Record<string, unknown>
+}
+interface ToolCallOptions extends ToolOptions {
+  onToolCalls?: (calls: unknown[]) => void
+}
+```
+
+```ts
+const tools = [{ type: 'function', function: {
+  name: 'get_weather', description: 'Weather lookup',
+  parameters: { type: 'object', properties: { city: { type: 'string' } } },
+} }]
+let calls: unknown[] = []
+const content = await requestRoomChat(roomId, [{ role: 'user', content: 'Weather in Tokyo?' }], {
+  model: 'my-model', tools, tool_choice: 'auto',
+  onDelta: (delta, full) => updateReply(full),
+  onToolCalls: merged => { calls = merged },
+})
+// After validating/executing a requested tool in the app, append the assistant
+// message { role: 'assistant', content, tool_calls: calls } and the result message
+// { role: 'tool', content: resultText, tool_call_id: callId } to the history.
+```
+
+`onToolCalls` runs once before the promise resolves if there are nonempty calls;
+text keeps streaming normally. It receives complete OpenAI-shaped calls, not
+partial SSE frames, including on tool-only responses whose text is `""`.
+The arrays are `unknown[]` because the v1 codec intentionally passes through
+opaque OpenAI JSON and validates only outer types. Validate the call objects
+and their argument strings in the app before using them. The library transports
+calls and results; it does not execute tools itself. See [protocol.md](protocol.md).
+
+For tool requests (including history containing the `tool` role or tool fields),
+`ConsumerClient` selects only providers announcing both `chat` and `tools`
+(exported as `TOOLS_SERVICE`), including on failover. If none arrive within the
+provider wait timeout, it throws `MistaiError` with `code: 'TOOLS_UNSUPPORTED'`.
+For transport-owning callers of `ConsumerService`, feed each announcement into
+`consumer.handleMessage(hello, providerId)` before requests and use
+`rejectByProvider` on disconnect; missing/withdrawn capability is rejected before
+sending. Existing `handleMessage(msg)` still works for correlating replies.
+
+To enable tools on the provider side:
+
+- Room providers: set `roomProvide[roomProviderId].supportsTools = true` and
+  call `RoomProviderService.update(options)` when changing the configuration.
+  The live hello includes `tools` alongside `chat` and the HTTP adapter forwards
+  tool definitions, tool choice and history. Only opt in when the Room's shared
+  HTTP targets support tools. The default is false, even for OpenAI-compatible URLs.
+- Custom providers: pass `{ supportsTools: true }` in `ProviderLogOptions`, and
+  announce `TOOLS_SERVICE` alongside `chat` whenever `provider.supportsTools`
+  is true. `supportsTools` may also be a function for live configuration.
+  `LlmCallFn` keeps its existing four parameters/return type and accepts a fifth
+  optional `toolOptions?: ToolCallOptions` argument. Call its `onToolCalls` with
+  complete calls before returning, or pass the options straight through:
+
+  ```ts
+  const provider = new ProviderService(send,
+    (messages, model, onDelta, reasoningEffort, toolOptions) =>
+      streamChatCompletion({ ...config, model, reasoningEffort }, messages, onDelta, undefined, toolOptions),
+    { supportsTools: true },
+  )
+  ```
+
+- `useNetworkProvider` also accepts `supportsTools: true` and forwards the
+  trailing options to its `callLlm`. Adding `tools` to `extraServices` is an
+  equivalent explicit opt-in when a chat handler is present and `supportsTools`
+  has not been set to false.
+
+When tools are not configured, incoming tool requests receive an
+`unsupported_service` error. Tool-free chat and its serialized output are
+unchanged. The protocol limits `MAX_TOOLS`, `MAX_TOOLS_BYTES`, `MAX_TOOL_CALLS`
+and the `requestUsesTools(messages, options)` detection helper are exported.
+
 Voice requests use `TtsRequestParams` (`text`, optional `model`, `voice`, `lang`,
-`speed`, `responseFormat`). `requestRoomTts` defaults omitted speed from the
+`speed`, `responseFormat`, `extra`). `requestRoomTts` defaults omitted speed from the
 shared voice configuration; direct consumer services use only their caller's
 hints. `SynthesizeFn(text, model, voice, lang, options?: TtsOptions)` receives
-one trailing object with optional speed/format. Existing providers remain
+one trailing object with optional speed/format/extra. Existing providers remain
 assignable. Returned audio uses the provider's actual MIME type.
+
+- TTS `extra` is an upstream JSON object (up to 8 KiB); resolved model, input,
+  voice, format and speed win except object-form `extra.voice`. Consumer input
+  limit defaults to 4096 Unicode code points, configurable via `maxTtsTextChars`
+  up to 10000 for newer providers. TTS audio cap is 32 MiB.
+- `SttOptions.extra?: [string, string][]` preserves duplicate ordered multipart
+  text fields (64 pairs, 8 KiB; no `model` or `file`). `requestSttRaw` on
+  `VoiceConsumerService` / `ConsumerClient` and `requestRoomSttRaw` opt in even
+  when extra is absent. They return `SttResult = SttRawResult | { text: string }`,
+  where `SttRawResult` carries `body: Uint8Array` and `contentType: string`.
+  Old peers may return text only. `requestStt` remains `Promise<string>`;
+  raw JSON must contain string `text` (`sttResultToText`), so use raw API for SRT,
+  VTT and other non-JSON formats. STT input ≤25 MiB, raw output ≤1 MiB.
+- `TranscribeFn(audio, mime, model, fileName, extra?)` now accepts the fifth
+  optional argument and returns `Promise<string | SttResult>`; old callbacks
+  remain valid. `buildTtsUpstreamBody`, `buildSttUpstreamForm`,
+  `synthesizeVoiceUpstream`, `transcribeVoiceUpstream` support custom HTTP
+  provider adapters. Consumer `ttsRequestTimeoutMs` and `sttRequestTimeoutMs`
+  default to 120 s; HTTP adapter deadlines are 600 s / 300 s respectively.
+  Set longer consumer deadlines when required. Host callbacks own cancellation.
+- For direct transport integrations prefer `voiceConsumer.handleMessage(fromId, msg)`
+  and `rejectByProvider` on disconnect. Share `createVoiceInferenceLimiter()`
+  with provider services for an 8-total / 2-per-peer inference limit. STT buffer
+  limits: 4 streams/peer, 32 total, 64 MiB total, 60 s idle cleanup.
+
+```ts
+const result = await client.requestSttRaw(roomId, {
+  audio, model: 'speech-model', extra: [['response_format', 'srt']],
+})
+const transcript = 'text' in result ? result.text : new TextDecoder().decode(result.body)
+```
 
 New provider:
 
@@ -131,23 +301,247 @@ New provider:
   the target changes or the providing Room stops; honor the supplied signal.
   The standalone OpenAI-compatible `fetchVoices(baseUrl, apiKey?, fetchFn?)`
   retains its existing signature.
-- `ProviderService(send, callLlm, { reasoningEffort?, onRequestLog?, maxLogEntries? })`:
-  invokes `LlmCallFn(messages, model, onDelta, reasoningEffort?)` with the request's
+- `ProviderService(send, callLlm, { reasoningEffort?, supportsTools?, onRequestLog?, maxLogEntries? })`:
+  invokes `LlmCallFn(messages, model, onDelta, reasoningEffort?, toolOptions?)` with the request's
   effort or the configured default. Pass it into `streamChatCompletion`'s config
   to forward upstream. Existing three-argument callbacks still work; callbacks
   may retain their own default when the fourth argument is undefined.
 - `resolveSharedTargets(config, refs)`: enabled HTTP refs only.
 - `inboundTarget(config, shared, model?)`: raw-ID matching in list order; rejects
   named requests outside a nonempty shared list with `model_not_shared`. Empty
-  model uses an enabled HTTP default, else first usable shared ref.
-- `roomOaiUpstream(config, shared)`: `/chat/completions`, `/models`, `/embeddings`
-  allowlist, same model rules, temperature removal and nonstreaming chat rewrite.
+  model uses an enabled HTTP default, else first usable shared ref. Optional
+  `family` and `requireExplicit` arguments constrain selection by endpoint and
+  metadata; unknown kinds are not treated as chat when a known kind is present.
+- `roomOaiUpstream(config, shared)`: resolves room-shared targets for the OAI
+  tunnel. The tunnel itself enforces the endpoint policy; actual available paths
+  depend on the resolver and the selected upstream. `ROOM_OAI_SERVICES` lists
+  its advertised OAI service names.
+
+### OAI tunnel and media jobs
+
+The root exports `OaiTunnelClient`, `OaiTunnelProvider` and all types needed
+to implement a custom relay. The existing `request(roomId, init)` and
+`OaiTunnelResponse.body: string` are unchanged for text/JSON callers.
+Use `requestBytes(roomId, init: OaiBinaryRequestInit)` for binary-safe transfers:
+it accepts `body?: string | Uint8Array` and returns `OaiBinaryResponse` with
+`status`, `contentType` and `body: Uint8Array`. Both accept `GET` / `POST` /
+`DELETE`, a wire-relative `path` (no `/v1`), optional content type and
+`model` routing hint (which must agree with any model in the request body),
+and `providerId` to constrain discovery to an eligible peer. GET/DELETE have
+empty bodies. `strictModel: true` requires an advertised exact model match
+when a model is specified; `signal` cancels local waiting/reassembly, not the
+remote job. Responses identify the responding provider via optional `providerId`
+(absent for local errors and aggregated lists).
+
+```ts
+const tunnel = new OaiTunnelClient({ createNode, nodeIdStorageKey: 'my-app:node-id' })
+const response = await tunnel.requestBytes(roomId, {
+  path: '/images/generations',
+  body: JSON.stringify({ model: 'image-model', prompt: 'a cat', response_format: 'b64_json' }),
+})
+if (response.status >= 400) throw new Error(new TextDecoder().decode(response.body))
+```
+
+`generateImage(roomId, body, providerId?)` is a convenience for the same image
+generation path. The [endpoint table](protocol.md#oai-endpoint-policy) lists
+all chat, embedding, image, audio translation, video, music, 3D, game and motion
+paths, body formats and deadlines. Not every provider supports every path;
+in particular the `oai` advertisement is not a guarantee that a media endpoint
+exists. Raw multipart is accepted as encoded bytes with a boundary-bearing
+content type. Do not stringify a `FormData` object; for example:
+
+```ts
+const form = new FormData()
+form.append('model', 'image-model')
+form.append('image', imageBlob, 'image.png')
+form.append('prompt', 'make the sky blue')
+const encoded = new Response(form)
+const edited = await tunnel.requestBytes(roomId, {
+  path: '/images/edits', contentType: encoded.headers.get('content-type')!,
+  body: new Uint8Array(await encoded.arrayBuffer()),
+})
+```
+
+For video/music/3D, keep one tunnel instance (or a single scoped Room client)
+for creation and follow-up operations. `OaiJobFamily` is `'videos' | 'music' | '3d'`.
+`createMediaJob(roomId, family, init)` resolves to `{ response, job?: JobHandle }`;
+`JobHandle` contains `{ roomId, providerId, family, id }`. A successful creation
+with a recognized job ID records a local pin; status/content/delete stay with
+that provider, and an unknown or mismatched pin returns 404 rather than probing
+another peer. The provider separately binds jobs to their requesting peer and
+resolved upstream. Pins/bindings are in-memory, not a durable job database.
+
+```ts
+const { response, job } = await tunnel.createMediaJob(roomId, 'music', {
+  body: JSON.stringify({ model: 'music-model', prompt: 'gentle piano' }),
+})
+if (!job) throw new Error(`Creation failed: ${response.status}`)
+const status = await tunnel.getJob(job) // poll this until completed or failed
+// After completion, consume windows incrementally to avoid a large allocation.
+for await (const bytes of tunnel.downloadJob(job)) await writeToOutput(bytes)
+// Explicit cleanup/cancellation when desired:
+await tunnel.deleteJob(job)
+```
+
+`listJobs(roomId, family)` aggregates jobs only from providers with known pins;
+`downloadJob(handle, options?: OaiDownloadJobOptions)` yields byte windows
+as an async iterator. Optional `variant` selects video/music content; for 3D,
+`totalBytes` can be supplied or is read from the pinned job's `data[0].bytes`.
+Windows are at most 8 MiB, with bounded read-only retries; the normal per-transfer
+18 MiB cap is not a total artifact-size guarantee. The caller owns polling,
+file storage, total download size policy and explicit job deletion. Aborting
+a local request does not delete a job. `getJob`, `listJobs`, `deleteJob`,
+and `downloadJob` accept an optional signal; `downloadJob` also accepts
+`onContentType` for the returned MIME type.
+
+For a single buffered music/video result, `requestMusic(roomId, body, options?)`,
+`requestVideo(...)` and `requestMedia(roomId, 'music' | 'videos', body, options?)`
+perform creation, pinned status polling and ranged download in one call.
+`OaiMediaRequestOptions` supports `signal`, `providerId`, `strictModel` (default
+true), `pollIntervalMs` (5 s), `maxBytes` (2 GiB), `timeoutMs` (3 h), `variant`
+and `onProgress`. `OaiMediaProgress` includes the pinned `job`, `stage`
+(`polling`, `downloading`, `completed`), status object, optional progress number
+and `bytesReceived`. `OaiMediaResult` contains `job`, `providerId`, `status`,
+`body: Uint8Array` and `contentType`. This convenience API accumulates data
+in memory; prefer `downloadJob` for large artifacts. Creation is not retried,
+and neither success nor local abort automatically deletes the upstream job.
+Capture its handle from the progress callback for explicit cleanup with a
+fresh signal if needed.
+
+```ts
+const music = await tunnel.requestMusic(roomId, { model: 'music-model', prompt: 'piano' }, {
+  signal: controller.signal, maxBytes: 64 * 1024 * 1024,
+  onProgress: ({ stage, progress, bytesReceived }) => showProgress(stage, progress, bytesReceived),
+})
+```
+
+The shared Room interface exposes the same operations: `generateRoomImage`,
+`requestRoomMusic`, `requestRoomVideo`, `requestRoomMedia`, `requestRoomBytes`,
+`requestRoomStream`, `createRoomMediaJob`, `getRoomJob`, `listRoomJobs`,
+`deleteRoomJob` and `downloadRoomJob`. A scope returned by `createRoomConsumers`
+also exposes these operations directly (`generateImage`, `requestMusic`,
+`requestVideo`, `requestMedia`, `requestBytes`, `requestStream`, etc.) so
+requests and job pins stay within that scope.
+
+For raw OpenAI SSE use `requestStream(roomId, init)` with POST JSON
+`stream: true` on `/chat/completions`, `/responses` or `/completions`, returning
+`OaiStreamResponse` with a `ReadableStream<Uint8Array>` instead of a buffer.
+The tunnel negotiates with peers advertising the corresponding service; old
+`oai`-only peers never receive the streaming marker. Non-SSE upstream replies
+(including JSON HTTP errors) are returned as a stream of buffered bytes.
+
+```ts
+import { parseSse } from '@tik-choco/mistai'
+const reply = await tunnel.requestStream(roomId, {
+  path: '/chat/completions', body: JSON.stringify({ model, messages, stream: true }),
+})
+if (reply.contentType.startsWith('text/event-stream')) {
+  for await (const event of parseSse(reply.body)) {
+    if (event.data === '[DONE]') break
+    handleEvent(JSON.parse(event.data))
+  }
+} else {
+  const text = await new Response(reply.body).text()
+  handleHttpReply(reply.status, text)
+}
+```
+
+`parseSse()` handles UTF-8 and SSE framing across chunks; it does not interpret
+OpenAI JSON or `[DONE]`. For custom providers `OaiUpstreamResolver(path, body,
+context?)` receives parsed JSON (or a model-shaped object for multipart and
+motion catalogs); return a configured `OaiUpstream` or null to decline a path.
+Set `OaiUpstream.model` to the resolved upstream ID, especially for multipart
+and motion paths. The optional `OaiResolveContext` includes the peer, policy,
+model, MIME type and streaming flag. `OaiTunnelProviderOptions` supports
+injected `fetch`, host `authorize(context)` and a shared `inferenceLimiter`.
+Only provider-configured upstream credentials are sent upstream. For URL-only
+image results requested as `b64_json`, the adapter permits its upstream origin
+and explicitly configured `artifactOrigins` (external origins must be HTTPS).
+
+Transport-independent helpers for custom integrations include
+`resolveOaiEndpoint`, `extractOaiModel`, `oaiRequiredService`, `oaiRequestMaxBytes`,
+`oaiDeadlineMs`, `routeOaiProviders`, `OaiJobPinStore`, `OaiJobBindingStore`,
+`createOaiRequestChunks`, `createOaiResponseChunks`, `OaiChunkAssembler`,
+`parseMultipart`, `buildMultipart`, `rewriteMultipartModel`, `legacyMultipartJson`,
+`buildOaiContentPath`, `downloadOai3d`, `downloadOaiMedia`, `createOaiStreamReceiver`
+and `encodeOaiStream`. Normal and streaming chunks have distinct encoding rules.
+
+### Peer identity and capabilities
+
+`NetworkOptions.peerAuth?: PeerAuthOptions`, `ConsumerClientOptions.peerAuth`
+and `OaiTunnelClientOptions.peerAuth` enable mistl DID peer authentication.
+Pass the same `peerAuth` to `createRoomConsumers` for scoped consumers and
+Room providers. The identity may be a `DidIdentity` from
+the `/identity` subpath or an external `PeerIdentitySigner` (`did`, async
+`sign(Uint8Array)` returning a raw Ed25519 signature). Without `peerAuth`, legacy
+anonymous persistent/random node IDs still work. Resolve the DID-derived ID
+before initializing the transport; explicit node IDs must agree with it.
+`createSharedNodeScope` rejects an authenticated handle if its DID-derived ID
+conflicts with the existing shared node. Use the same identity for all stacks.
+
+```ts
+import { Network, nodeIdForDid, type PeerAuthOptions } from '@tik-choco/mistai'
+import { createDidIdentity } from '@tik-choco/mistai/identity'
+
+// Load a persisted identity in production rather than creating one per join.
+const identity = await createDidIdentity()
+const peerAuth: PeerAuthOptions = { identity }
+const network = new Network({ createNode, nodeId: await nodeIdForDid(identity.did), peerAuth })
+await network.join(roomId)
+```
+
+`Network.id` can initially be empty for an authenticated network;
+`await network.resolveId()` returns the derived identity. `verifiedDid(peerId)`
+returns the current verified DID if available. `peerAuth.capabilities` supplies
+held signed grants; callbacks include `onVerifiedChange`, `onReject`,
+`onCapabilityDelivered`, `onCapabilityPresented`, `onCapabilitySent`,
+`onCapabilityRevoked` and `onError`. `onCapabilitySent` is not a remote ACK.
+`trustedIssuers` can be specified globally or per service. Network methods
+`addCapability`, `heldCapabilities`, `addIssuedCapability`, `issuedCapabilities`,
+`deliverCapability`, `revokeCapability`, `presentedCapabilities` and
+`checkPeerCapability` support host policy integration.
+
+The `/identity` subpath contains the full signing and capability toolkit
+(`createDidHello`, `verifyDidHello`, `issueCapability`, `checkCapability`,
+`verifyCapability`, `CapabilityPresenter`, etc.). Signed mistl capabilities
+are distinct from the existing same-person `DelegationV1` format. Authenticated
+identity and a valid capability are not by themselves a complete provider
+authorization or billing system. `ProviderAuthorizer` implements AI policy
+checks with deny, verified allow, valid capability, then open/allowlist mode;
+`ProviderAuthorizationPolicy` accepts `allow` / `deny` rules (`subject`,
+optional `expiresAt` in Unix ms), default `limits` and per-subject `overrides`.
+`RoomProviderService` and `useNetworkProvider` accept `authorizationPolicy`
+and an optional host-owned `ProviderUsageMeter`. The meter is in-memory and
+reserves request counts and records output characters when the host supplies
+them; peer and capability limits are independent, with UTC day/month/total
+periods. This is not a durable usage ledger or an escrow implementation;
+applications with custom providers must apply authorization and metering
+at admission. Capability state is in-memory unless the host restores it.
+Legacy peers can still exchange AI messages where the provider's policy allows
+anonymous access. See the
+[peer-auth wire format](protocol.md#did-peer-authentication-and-capabilities).
+
+### Errors and compatibility
+
+`MistaiError.fromRemote(message, code?, details?)` maps wire codes while retaining
+`remoteCode` and the legacy `details.code`. Known wire codes map to uppercase
+`MistaiErrorCode` values: `UNSUPPORTED_SERVICE`, `MODEL_NOT_SHARED`, `FORBIDDEN`,
+`USAGE_LIMIT_EXCEEDED`, `UNSUPPORTED_PATH`, `REQUEST_REJECTED`, `REQUEST_TOO_LARGE`.
+Missing or unrecognized codes remain `REMOTE_ERROR` with the original message.
+`remoteErrorScope` distinguishes provider, request, authorization and unknown
+errors; `isAuthorizationError` and `isFailoverEligible` help application policy.
+An OAI discovery failure for a missing advertised model uses `OaiModelNotFoundError`
+(`code: 'MODEL_NOT_FOUND'`), distinct from a remote `MODEL_NOT_SHARED` rejection.
+Non-success HTTP status in `request`, `requestBytes` or `requestStream` is a
+response, not necessarily a rejected promise: check `status` and `contentType`.
+Local validation, transport and `oai_error` failures can reject. Never blindly
+retry requests on denial/usage limits or unsupported paths.
 
 ## Shared configuration
 
 Types: `LlmProviderV1`, `ModelRefV1`, `SharedLlmConfigV1`, `VoiceConfigV1`,
 `ResolvedLlmTargetV1`. Providers add optional `enabled`, `models`,
-`modelsFetchedAt`; config adds optional `defaultModel`. Legacy presets/default
+`modelsFetchedAt`, `modelInfo`; config adds optional `defaultModel`. Legacy presets/default
 preset/network data remain available for migration and survive saves unchanged.
 
 - Storage: `LLM_CONFIG_KEY`, `LLM_CONFIG_VERSION`, `emptyLlmConfig`,
@@ -397,9 +791,97 @@ separately (including using `RoomProviderOptions.fetchVoices` if applicable).
 - `useRoomProviders(options)` reconciles all providing rooms and the consumer
   join policy. Supply `taskRefs` and `settingsOpen` along with provider options.
 - Pickers: `ModelPicker`, `TwoPaneModelPicker`, `ReasoningPicker`, `ChoicePicker`.
+  Chat model pickers omit explicitly non-chat kinds and show a metered badge;
+  sharing checklists can still include non-chat models. Unknown/missing metadata
+  remains compatible with legacy providers.
 - Matching/voice helpers: `matchesModelQuery`, `sameModel`, `modelKey`,
   `shouldShowTtsVoiceRow`, `resolveTtsVoiceOptions`, `buildTtsVoiceOptionValues`.
 
 Existing `useConsumerStatus`, `useConsumerConnection`, generic
 `useNetworkProvider`, capability-routing helpers and status/log components
 remain available. Preset-era settings panels/adapters are removed.
+`UseNetworkProviderOptions` also accepts `advertisedModelInfo` (limited to
+advertised models), `peerAuth`, `authorizationPolicy`, `usageMeter` and
+`inferenceLimiter` for custom providers.
+
+## mistl Service API v1
+
+Import `ServiceApiClient`, `ServiceApiError` and the wire types from
+`@tik-choco/mistai/service-api`. This is the dashboard listener's HTTP
+management API, separate from the OpenAI-compatible API and P2P services.
+Use manage tokens **only on the server; never expose them to browsers**.
+Usage-scoped tokens can read info, usage and usage events. Use loopback,
+TLS or a suitably configured tunnel to protect bearer credentials; the
+Service API has no browser CORS or cookie authentication.
+
+```ts
+import { ServiceApiClient, ServiceApiError } from "@tik-choco/mistai/service-api"
+
+const client = new ServiceApiClient({
+  baseUrl: "http://127.0.0.1:8080", // or .../service/v1
+  token: manageToken, // retrieved from the backend's secret store
+})
+
+const info = await client.getInfo()
+const { token, info: consumer } = await client.createToken({
+  name: "customer",
+  models: ["example-model"],
+  limits: { period: "month", max_requests: 1000 },
+  ttl_secs: 2592000,
+})
+```
+
+The constructor also accepts `fetch?: typeof fetch` for injection.
+The base URL is normalized to end in `/service/v1`; query strings and
+fragments (including dashboard login query tokens) are not forwarded.
+The client sends scoped Bearer authentication and throws `ServiceApiError`
+with `status`, `code` and `message` for unsuccessful HTTP responses.
+
+| Method | HTTP endpoint |
+| --- | --- |
+| `getInfo()` | GET /info |
+| `getUsage(service?)` | GET /usage |
+| `getUsageEvents({ after?, limit? })` | GET /usage/events |
+| `iterateUsageEvents({ after?, limit? })` | Paginated GET /usage/events |
+| `listGrants(service?)` | GET /grants |
+| `putGrant(service, subject, body)` | PUT /grants/{service}/{subject} |
+| `deleteGrant(service, subject)` | DELETE /grants/{service}/{subject} |
+| `listTokens()` | GET /tokens |
+| `createToken(body)` | POST /tokens |
+| `updateToken(id, patch)` | PATCH /tokens/{id} |
+| `deleteToken(id)` | DELETE /tokens/{id} (revoke, not erase) |
+| `listCapabilities()` | GET /caps |
+| `issueCapability(body)` | POST /caps |
+| `revokeCapability(id)` | DELETE /caps/{id} |
+
+Services are `ai` or `escrow`. Response types retain mistl's snake_case
+fields and RFC3339 date strings; capability validity times are Unix
+milliseconds. Integer counters and cursors use JS safe integers, not
+the full Rust u64 range; unsafe integers are rejected rather than rounded.
+JSON bodies are limited to 64 KiB (UTF-8), and TTLs are mutually exclusive
+with `expires_at` (60 seconds to 10 years; capabilities at most 366 days).
+Token creation returns the secret only once; the token management endpoints
+are restricted to infer-only credentials.
+Grant subjects may be a DID or node ID; path segments are percent-encoded
+by the client. Usage-event cursors default to `after: 0` and `limit: 100`
+(1–1000). A capability issue request requires `aud`, `service`, `actions`;
+resource defaults to `*`, validity defaults to seven days on the server.
+HTTP errors include 400 `invalid_request`, 401 `unauthorized`,
+403 `scope_required`, 404 `not_found`, 405 `method_not_allowed`,
+411 `length_required`, 413 `payload_too_large`, 415 `unsupported_media_type`
+and 500 `internal_error`. If the response lacks a structured error, the
+client uses `http_error`. Transport errors may reject independently.
+
+For usage ingestion, the async iterator yields whole `UsageEventsPage` objects
+until and including the empty terminal page. It advances using the response's
+`next` cursor and exposes `oldest` and `gap` on every page. The host should
+persist/deduplicate by provider node ID and sequence, and commit `next` only
+after processing that page. A gap signals missing retained events; reconcile
+it separately. The client does not store cursors or poll continuously.
+
+```ts
+for await (const page of client.iterateUsageEvents({ after: savedCursor, limit: 100 })) {
+  if (page.gap) await reportGap(info.node_id, page.oldest)
+  await persistPage(info.node_id, page.events, page.next)
+}
+```

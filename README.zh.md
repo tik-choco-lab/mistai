@@ -117,14 +117,19 @@ room.onMessage((fromId, bytes) => {
 | `@tik-choco/mistai/preact` | 钩子、状态与日志组件、共用设置界面 |
 | `@tik-choco/mistai/dom` | 无需安装 Preact 的命令式共用设置界面 |
 | `@tik-choco/mistai/llm-config` | localStorage 中跨应用共享的 LLM 配置 |
-| `@tik-choco/mistai/identity` | DID 委派链 |
+| `@tik-choco/mistai/identity` | DID 委派链、节点身份认证、签名能力凭证 |
+| `@tik-choco/mistai/service-api` | mistl HTTP 管理与用量 API（服务端） |
 
-完整清单见 [`docs/api.md`](docs/api.md)。
+聊天请求可通过 `signal`、`strictModel` 和 `retry` 控制取消、严格模型选择与重试。
+OAI 隧道在原有文本响应之外支持 `requestBytes()`、`requestStream()`、DELETE，
+以及固定提供方的视频、音乐和 3D 任务。语音支持 TTS 附加 JSON 和 STT 原始响应
+（旧节点可回退到文本）。模型元数据、DID 节点认证、限制及支持的路径详见
+[`docs/api.md`](docs/api.md) 和 [`docs/protocol.md`](docs/protocol.md)。
 
 ## 本地化
 
-默认消息为英文，但本库在本地产生的每一个失败都是带稳定 `code` 的 `MistaiError`。请通过映射
-`code` 来本地化，而不要去匹配英文文本。
+默认消息为英文。请使用 `MistaiError` 的稳定 `code` 来本地化，而不要匹配英文文本。
+中止原因、HTTP 状态和 `ServiceApiError` 等应分别处理。
 
 ```ts
 import { MESSAGES_JA, formatMistaiError, formatMistaiCode } from '@tik-choco/mistai'

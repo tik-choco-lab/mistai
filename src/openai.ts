@@ -5,8 +5,12 @@
 // Unified from tc-mistllm/src/lib/openai.ts (callOpenAI/fetchModels) and
 // tc-translate/src/lib/llm.ts (temperature / reasoning_effort support).
 
-import type { ChatMessage } from "./protocol.js";
+import { MAX_TOOL_CALLS, requestUsesTools, type ChatMessage, type ToolCallOptions } from "./protocol.js";
 import { MistaiError } from "./errors.js";
+
+// Use the same bounded, timeout-aware HTTP adapters for direct callers and
+// room providers; their config identifies the already-resolved upstream model.
+export { synthesizeVoiceUpstream, transcribeVoiceUpstream } from "./voice-provider.js";
 
 export interface OpenAIConfig {
   baseUrl: string;
@@ -20,15 +24,18 @@ export type FetchFn = typeof fetch;
 /**
  * Calls {baseUrl}/chat/completions with the given messages. `onDelta` is
  * invoked for each streamed content fragment. Resolves with the full
- * assembled content once the response completes.
+ * assembled content once the response completes. The optional fifth argument
+ * forwards tool fields and receives complete merged tool calls at completion.
  */
 export async function streamChatCompletion(
   config: OpenAIConfig,
   messages: ChatMessage[],
   onDelta?: (delta: string) => void,
   fetchFn: FetchFn = fetch,
+  toolOptions: ToolCallOptions = {},
 ): Promise<string> {
   const url = `${config.baseUrl.replace(/\/+$/, "")}/chat/completions`;
+  const toolAware = requestUsesTools(messages, toolOptions) || toolOptions.onToolCalls !== undefined;
 
   let response: Response;
   try {
@@ -40,9 +47,12 @@ export async function streamChatCompletion(
       },
       body: JSON.stringify({
         model: config.model,
-        messages,
+        messages: messages.map(m => m.role === "assistant" && m.content === "" && m.tool_calls !== undefined
+          ? { ...m, content: null } : m),
         stream: true,
         ...(config.reasoningEffort !== undefined ? { reasoning_effort: config.reasoningEffort } : {}),
+        ...(toolOptions.tools !== undefined ? { tools: toolOptions.tools } : {}),
+        ...(toolOptions.tool_choice !== undefined ? { tool_choice: toolOptions.tool_choice } : {}),
       }),
     });
   } catch (err) {
@@ -58,16 +68,21 @@ export async function streamChatCompletion(
 
   const contentType = response.headers.get("content-type") ?? "";
   if (contentType.includes("text/event-stream") && response.body) {
-    return streamSse(response.body, onDelta);
+    return streamSse(response.body, onDelta, toolAware, toolOptions.onToolCalls);
   }
 
   const json = await response.json().catch(() => null);
-  const content = (json as { choices?: { message?: { content?: unknown } }[] } | null)?.choices?.[0]?.message
-    ?.content;
-  if (typeof content !== "string") {
+  const message = (json as { choices?: { message?: { content?: unknown; tool_calls?: unknown } }[] } | null)?.choices?.[0]?.message;
+  const acc = new ToolCallAccumulator();
+  if (toolAware) acc.apply(message?.tool_calls);
+  const calls = acc.finish();
+  const content = typeof message?.content === "string" ? message.content
+    : message?.content == null && calls.length > 0 ? "" : undefined;
+  if (content === undefined) {
     throw new MistaiError("UPSTREAM_BAD_RESPONSE", "LLM API returned a response with an unexpected format");
   }
-  onDelta?.(content);
+  if (calls.length === 0 || content.length > 0) onDelta?.(content);
+  if (calls.length > 0) toolOptions.onToolCalls?.(calls);
   return content;
 }
 
@@ -217,43 +232,129 @@ export async function fetchVoices(baseUrl: string, apiKey = "", fetchFn: FetchFn
   return [];
 }
 
-async function streamSse(
-  body: ReadableStream<Uint8Array>,
-  onDelta?: (delta: string) => void,
-): Promise<string> {
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let full = "";
+// mistl openai.rs:151-237: combine by index, not array position unless index
+// is missing/invalid; id/name are first non-empty values, arguments concatenate.
+const MAX_TOOL_ARGS_BYTES = 4 * 1024 * 1024;
+const MAX_SSE_LINE_BYTES = 8 * 1024 * 1024;
+type PartialToolCall = { id: string; name: string; arguments: string };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
+class ToolCallAccumulator {
+  private readonly calls = new Map<number, PartialToolCall>();
+  private argsBytes = 0;
 
-    const lines = buffer.split("\n");
-    buffer = lines.pop() ?? "";
-
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith("data:")) continue;
-      const data = trimmed.slice("data:".length).trim();
-      if (data === "[DONE]") continue;
-
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(data);
-      } catch {
-        continue; // Ignore malformed SSE lines (e.g. keep-alive comments).
+  apply(delta: unknown): void {
+    if (!Array.isArray(delta)) return;
+    for (const [pos, item] of delta.entries()) {
+      const raw = isRecord(item) ? item : {};
+      const index = typeof raw.index === "number" && Number.isInteger(raw.index) && raw.index >= 0 ? raw.index : pos;
+      if (index >= MAX_TOOL_CALLS) throw new MistaiError("UPSTREAM_BAD_RESPONSE", "Upstream returned too many tool calls.");
+      let entry = this.calls.get(index);
+      if (!entry) {
+        entry = { id: "", name: "", arguments: "" };
+        this.calls.set(index, entry);
       }
-      const delta = (parsed as { choices?: { delta?: { content?: string } }[] })?.choices?.[0]
-        ?.delta?.content;
-      if (typeof delta === "string" && delta.length > 0) {
-        full += delta;
-        onDelta?.(delta);
+      if (!entry.id && typeof raw.id === "string") entry.id = raw.id;
+      if (!isRecord(raw.function)) continue;
+      if (!entry.name && typeof raw.function.name === "string") entry.name = raw.function.name;
+      if (typeof raw.function.arguments === "string") {
+        this.argsBytes += new TextEncoder().encode(raw.function.arguments).byteLength;
+        if (this.argsBytes > MAX_TOOL_ARGS_BYTES) throw new MistaiError("UPSTREAM_BAD_RESPONSE", "Upstream tool call arguments are too large.");
+        entry.arguments += raw.function.arguments;
       }
     }
   }
 
+  finish(): unknown[] {
+    return [...this.calls.entries()].sort(([a], [b]) => a - b)
+      .filter(([, call]) => call.name.length > 0)
+      .map(([index, call]) => ({
+        id: call.id || `call_${index}`, type: "function",
+        function: { name: call.name, arguments: call.arguments },
+      }));
+  }
+}
+
+async function streamSse(
+  body: ReadableStream<Uint8Array>,
+  onDelta: ((delta: string) => void) | undefined,
+  toolAware: boolean,
+  onToolCalls?: ToolCallOptions["onToolCalls"],
+): Promise<string> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = new Uint8Array(0);
+  let lineBytes = 0;
+  let full = "";
+  const acc = new ToolCallAccumulator();
+  // Apply extension-specific limits/errors only in tool-aware calls; legacy
+  // text-only calls keep their original behavior, including ignored SSE fields.
+  const lineLimit = toolAware ? MAX_SSE_LINE_BYTES : Infinity;
+
+  const applyLine = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("data:")) return;
+    const data = trimmed.slice("data:".length).trim();
+    if (data === "[DONE]") return;
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(data);
+    } catch {
+      return; // Ignore malformed SSE lines (e.g. keep-alive comments).
+    }
+    if (toolAware && isRecord(parsed) && parsed.error != null) {
+      const err = parsed.error;
+      const detail = isRecord(err) && typeof err.message === "string" ? err.message
+        : typeof err === "string" ? err : JSON.stringify(err);
+      throw new MistaiError("UPSTREAM_HTTP_ERROR", `LLM API returned an error (502): ${detail.slice(0, 500)}`, { status: 502 });
+    }
+    const delta = (parsed as { choices?: { delta?: { content?: unknown; tool_calls?: unknown } }[] })?.choices?.[0]?.delta;
+    if (toolAware) acc.apply(delta?.tool_calls);
+    if (typeof delta?.content === "string" && delta.content.length > 0) {
+      full += delta.content;
+      onDelta?.(delta.content);
+    }
+  };
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      for (let start = 0; start < value.length;) {
+        const newline = value.indexOf(10, start);
+        const end = newline < 0 ? value.length : newline + 1;
+        const part = value.subarray(start, end);
+        const required = lineBytes + part.length;
+        if (required > lineLimit) throw new MistaiError("UPSTREAM_BAD_RESPONSE", "Upstream SSE line is too large.");
+        // Decode only complete lines (HTTP reads can split a UTF-8 character).
+        if (lineBytes === 0 && newline >= 0) {
+          applyLine(decoder.decode(part));
+        } else {
+          // Grow a bounded contiguous buffer for fragmented lines rather than
+          // retaining an unbounded number of tiny HTTP chunks.
+          if (required > buffer.length) {
+            const grown = new Uint8Array(Math.min(lineLimit, Math.max(required, buffer.length * 2, 1024)));
+            grown.set(buffer.subarray(0, lineBytes));
+            buffer = grown;
+          }
+          buffer.set(part, lineBytes);
+          lineBytes = required;
+          if (newline >= 0) {
+            applyLine(decoder.decode(buffer.subarray(0, lineBytes)));
+            lineBytes = 0;
+          }
+        }
+        start = end;
+      }
+    }
+  } catch (err) {
+    await reader.cancel().catch(() => {});
+    throw err;
+  } finally {
+    reader.releaseLock();
+  }
+
+  const calls = acc.finish();
+  if (calls.length > 0) onToolCalls?.(calls);
   return full;
 }

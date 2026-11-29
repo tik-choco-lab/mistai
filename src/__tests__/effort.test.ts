@@ -18,8 +18,8 @@ describe('reasoning effort on wire v1', () => {
     expect(decode(encode(msg))).toEqual(msg);
   });
 
-  it.each([null, 3, false, {}, []])('drops invalid optional effort %j without losing an old request', reasoning_effort => {
-    expect(decode(JSON.stringify({ ...request, reasoning_effort }))).toEqual(request);
+  it.each([null, 3, false, {}, []])('rejects a request with non-string effort %j', reasoning_effort => {
+    expect(decode(JSON.stringify({ ...request, reasoning_effort }))).toBeNull();
   });
 
   it('round-trips an old-consumer request with no field', () => {
@@ -83,7 +83,7 @@ describe('reasoning effort on wire v1', () => {
 describe('chat entry points', () => {
   it('preserves task effort when failing over before streaming starts', async () => {
     const node = new FakeMistNode('consumer');
-    const client = new ConsumerClient({ createNode: () => node });
+    const client = new ConsumerClient({ createNode: () => node, retry: true });
     try {
       await client.connect('team');
       for (const id of ['first', 'second']) node.emit(EVENT_RAW, id, encode({ v: 1, type: 'provider_hello', models: ['raw'] }));

@@ -118,14 +118,20 @@ room.onMessage((fromId, bytes) => {
 | `@tik-choco/mistai/preact` | フック、ステータス・ログのコンポーネント、共通設定画面 |
 | `@tik-choco/mistai/dom` | Preact 不要の命令的 API による共通設定画面 |
 | `@tik-choco/mistai/llm-config` | localStorage 上のアプリ横断 LLM 設定 |
-| `@tik-choco/mistai/identity` | DID 委譲チェーン |
+| `@tik-choco/mistai/identity` | DID 委譲チェーン、ピア認証、署名付きケイパビリティ |
+| `@tik-choco/mistai/service-api` | mistl の HTTP 管理・利用量 API（サーバー側） |
 
-一覧は [`docs/api.md`](docs/api.md) にあります。
+チャットは `signal`・`strictModel`・`retry` で要求単位の中断・モデル選択・再試行を制御できます。
+OAI トンネルは従来の文字列応答に加え、`requestBytes()`、`requestStream()`、DELETE、
+提供者を固定した動画・音楽・3D ジョブに対応します。音声は TTS の追加 JSON、STT の raw 応答
+（旧ピアではテキストにフォールバック）を扱えます。
+モデルメタデータ、DID ピア認証、利用制限、対応パスと制約の詳細は
+[`docs/api.md`](docs/api.md) と [`docs/protocol.md`](docs/protocol.md) を参照してください。
 
 ## 多言語化
 
-既定のメッセージは英語ですが、このライブラリがローカルで発生させる失敗はすべて安定した `code`
-を持つ `MistaiError` です。英語の文面を照合するのではなく、`code` を対応付けて翻訳してください。
+既定のメッセージは英語です。`MistaiError` の翻訳には英語の文面ではなく安定した `code` を使用してください。
+中断理由、HTTP ステータス、`ServiceApiError` などは個別に扱います。
 
 ```ts
 import { MESSAGES_JA, formatMistaiError, formatMistaiCode } from '@tik-choco/mistai'

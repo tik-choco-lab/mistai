@@ -109,10 +109,16 @@ fragment and the accumulated reply; the promise resolves with the full text.
 The scoped `rooms.requestRoomChat` uses the same API. Existing positional
 `requestRoomChat(roomId, messages, model?, onDelta?)` calls remain supported.
 
-**Routing rule: room chat -> `llm_request` (streaming); the oai tunnel is only
-for vision/OCR image content parts, `/models`, and `/embeddings`.** Effort does
-not require the tunnel. `ConsumerClient.requestChat` also accepts
-`{ model?, reasoningEffort?, onDelta? }`.
+**Routing rule: typed room chat uses `llm_request` (streaming); the OAI tunnel
+handles raw HTTP-shaped requests, multimodal inputs and media.** Effort does
+not require the tunnel. `ConsumerClient.requestChat` and `requestRoomChat`
+also accept `signal`, `strictModel` and `retry` for per-request control.
+
+The tunnel retains text `request()` and adds binary `requestBytes()`, negotiated
+`requestStream()`, DELETE and provider-pinned media jobs (video, music, 3D).
+Voice supports TTS extra JSON and raw STT results with legacy text fallback.
+See [API reference](docs/api.md) for examples, model metadata, optional DID
+peer auth and the separate server-side `@tik-choco/mistai/service-api` client.
 
 The task's effort is sent as optional `llm_request.reasoning_effort` on wire v1.
 Values `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, and unknown
@@ -235,9 +241,10 @@ Each room advertises only raw model IDs from its enabled HTTP shared references.
 Room models cannot be re-shared. Duplicate IDs resolve to the first usable ref
 in list order. Named requests absent from a nonempty stored share list receive
 `model_not_shared`; an empty model uses the enabled HTTP default, otherwise the
-first usable shared ref. The OpenAI tunnel enforces the same model rules for
-`/chat/completions`, `/models` and `/embeddings`, removes temperature, and buffers
-chat responses. TTS/STT are advertised only with usable HTTP voice targets.
+first usable shared ref. The OAI tunnel enforces endpoint and model policy;
+media, multipart and raw SSE depend on peer and upstream support. See the
+[endpoint table](docs/protocol.md#oai-endpoint-policy). TTS/STT are advertised
+only with usable HTTP voice targets.
 
 For a non-Preact host, `new RoomProviderService({ config, roomProvide, consumers })`
 offers `update(options)`, `subscribe(cb)`, `states` and `destroy()`.
