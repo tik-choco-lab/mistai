@@ -155,9 +155,23 @@ try {
 
 ## 状态
 
-已在同一系列的多个浏览器应用中使用，但 API 尚未冻结 —— 次版本仍会改动它。未发布到 npm，请从
-git 标签安装。OpenAI 隧道在 v1 中不支持流式：提供方会解析为一次非流式的上游调用，并一次性中继
+已在同一系列的多个浏览器应用中使用，但 API 尚未冻结 —— 次版本仍会改动它。已通过 npm 发布。
+OpenAI 隧道在 v1 中不支持流式：提供方会解析为一次非流式的上游调用，并一次性中继
 响应。
+
+## 发布（维护者）
+
+在已同步且工作区干净的 `main` 上运行 `just check`，然后执行：
+
+```sh
+just publish status
+just publish beta --push        # 默认 minor，重复执行递增 beta
+just publish stable --push      # 将当前 beta 提升为稳定版
+```
+
+使用 `beta patch` / `beta major` 指定版本增量。不加 `--push` 时，`guru s` 仅创建本地版本提交。
+推送到 `main` 后，CI 会暂存发布（beta: `next`，稳定版: `latest`）并创建版本标签。
+在 npmjs.com 上批准暂存的软件包即可完成发布。
 
 ## 许可
 

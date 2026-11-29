@@ -158,9 +158,23 @@ try {
 ## ステータス
 
 同じファミリーの複数のブラウザアプリで使われていますが、API は固まっていません。マイナー
-バージョンでも変わります。npm では配布しておらず、git タグから入れてください。OpenAI トンネルは
+バージョンでも変わります。npm で配布しています。OpenAI トンネルは
 v1 ではストリーミングしません。プロバイダが非ストリーミングの上流呼び出しに解決し、応答を
 まとめて中継します。
+
+## リリース（メンテナー向け）
+
+同期済みで変更のない `main` で `just check` を実行してから、以下を使用します。
+
+```sh
+just publish status
+just publish beta --push        # 既定は minor、繰り返すと次の beta
+just publish stable --push      # 現在の beta を安定版に昇格
+```
+
+`beta patch` / `beta major` で bump を指定できます。`--push` を省略すると `guru s` による
+ローカルのバージョン更新コミットのみ作成します。`main` への push 後、CI が staged publish
+（beta: `next`、安定版: `latest`）とタグ作成を行います。npmjs.com で承認すると公開完了です。
 
 ## ライセンス
 

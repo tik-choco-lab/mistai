@@ -309,4 +309,19 @@ npm run api:list
 The transport is injected; unit tests use in-memory nodes. Real peer discovery
 and upstream availability depend on the host's transport and endpoints.
 
+### Releasing (maintainers)
+
+On a clean, synchronized `main`, run `just check` and then:
+
+```sh
+just publish status
+just publish beta --push        # minor by default; repeat for the next beta
+just publish stable --push      # promote the current beta
+```
+
+Use `beta patch` or `beta major` to select another bump. Without `--push`, only
+a local version commit is made via `guru s`. CI stages the package on a push to
+`main` (beta: `next`, stable: `latest`) and creates the version tag. Approve the
+staged package on npmjs.com to finish the release.
+
 Licensed under [MPL-2.0](LICENSE).
