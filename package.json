@@ -24,6 +24,10 @@
       "types": "./dist/preact/index.d.ts",
       "default": "./dist/preact/index.js"
     },
+    "./dom": {
+      "types": "./dist/dom/index.d.ts",
+      "default": "./dist/dom/index.js"
+    },
     "./llm-config": {
       "types": "./dist/llm-config.d.ts",
       "default": "./dist/llm-config.js"
@@ -38,13 +42,14 @@
     "dist"
   ],
   "scripts": {
-    "build": "node scripts/styles.mjs && tsc -p tsconfig.build.json && node -e \"require('fs').copyFileSync('src/preact/ui.css','dist/preact/ui.css')\"",
+    "build": "node scripts/styles.mjs && tsc -p tsconfig.build.json && node scripts/build-dom.mjs && node -e \"require('fs').copyFileSync('src/preact/ui.css','dist/preact/ui.css')\" && node scripts/check-dom.mjs",
     "test": "vitest run",
     "prepare": "npm run build",
     "check:i18n": "npm run build && node scripts/check-i18n.mjs",
     "api:list": "node scripts/export-list.mjs"
   },
   "devDependencies": {
+    "esbuild": "^0.28.2",
     "happy-dom": "^20.14.5",
     "preact": "^10.29.1",
     "typescript": "~6.0.2",

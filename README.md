@@ -298,6 +298,7 @@ The localStorage key and wire protocol remain v1; the library version is 0.10.3.
 See the [API overview](docs/api.md) and the [complete exported API](docs/exports.md).
 Core protocol, low-level services, status components, generic provider hooks,
 OpenAI client and `/identity` remain available.
+Use `@tik-choco/mistai/dom` for imperative settings UI in non-Preact apps, with no Preact installation required.
 
 ```sh
 npm test

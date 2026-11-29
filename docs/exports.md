@@ -1,4 +1,4 @@
-# Exported API (v0.10.5)
+# Exported API (v0.11.0-beta.1)
 
 Generated from the public entry points. `ui.css` is the stylesheet subpath.
 
@@ -45,8 +45,20 @@ Generated from the public entry points. `ui.css` is the stylesheet subpath.
 
 `DelegationV1`, `DidIdentity`, `PairError`, `PairRequest`, `PairResponse`, `PublicDidIdentity`, `RequestDelegationOptions`, `ResolvedSender`.
 
+
+## `@tik-choco/mistai/dom`
+
+**Values**
+
+`mountLlmSettings`.
+
+**Types**
+
+`DomLlmSettingsHandle`, `DomLlmSettingsProps`, `DomSlot`, `LlmConfigStore`, `LlmLocalSettings`, `LlmProviderV1`, `LlmSettingsLocalAdapter`, `LlmSettingsLocale`, `LlmSettingsMessages`, `LlmSettingsMicAdapter`, `LlmSettingsSharingContext`, `LlmSettingsTab`, `LlmSettingsTask`, `LlmSettingsVoiceAdapter`, `ModelListFetcher`, `ModelRef`, `ModelRefV1`, `ProviderSettings`, `ReasoningEffort`, `RoomProvide`, `RoomProvideV1`, `SharedLlmConfigV1`, `TaskModelV1`, `VoiceConfigV1`, `VoiceListFetcher`.
+
 ## Settings integration notes
 
 - `VoiceListFetcher = (provider: LlmProviderV1, options: { signal: AbortSignal }) => Promise<string[]>` (the standalone `fetchVoices` is unchanged).
 - `LlmSettingsProps.tabs?: LlmSettingsTab[]` controls visible tabs and order; `sharingPanel?: ComponentChildren | ((ctx: LlmSettingsSharingContext) => ComponentChildren)` replaces Sharing content.
+- `mountLlmSettings(target, props)` provides imperative `update(patch)` and `unmount()`; DOM slots receive an HTMLElement and context with optional cleanup. No Preact installation is required.
 - Settings and HTTP / Room tabs support automatic activation with Left/Right (wraparound), Home/End, roving tabindex and ARIA panel links. See [api.md](api.md).

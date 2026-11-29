@@ -7,6 +7,7 @@ TypeScript entry points. See [README](../README.md) for usage and migration note
 | --- | --- |
 | `@tik-choco/mistai` | Protocol, services, HTTP client, model catalog, room consumers/provider, shared node |
 | `@tik-choco/mistai/preact` | Settings, pickers, room/config/catalog hooks, status and log components |
+| `@tik-choco/mistai/dom` | Imperative settings UI for DOM, React, Vue and other non-Preact hosts |
 | `@tik-choco/mistai/llm-config` | Shared v1 configuration, injectable storage, resolution, CRUD and migration |
 | `@tik-choco/mistai/identity` | DID keys, delegation chains, storage and pairing |
 | `@tik-choco/mistai/ui.css` | Settings and status styles, theme/motion tokens |
@@ -186,6 +187,100 @@ synchronous in-memory snapshot before rendering. In `set`, update that snapshot
 before starting asynchronous persistence, stamp `updatedAt` if needed, and notify
 subscribers; also update the snapshot and notify them on external changes.
 Library writers clone snapshots before editing them.
+
+## DOM (`@tik-choco/mistai/dom`)
+
+Use `mountLlmSettings` to render the same settings UI from a non-Preact app.
+Import the stylesheet separately:
+
+```ts
+import { mountLlmSettings, type LlmLocalSettings } from '@tik-choco/mistai/dom'
+import '@tik-choco/mistai/ui.css'
+
+let local: LlmLocalSettings = { tasks: {}, roomProvide: {}, recentModels: [] }
+const settings = mountLlmSettings(document.getElementById('settings')!, {
+  tasks: [{ id: 'summary', label: 'Summarize', reasoning: true }],
+  localSettings: { get: () => local, set: next => { local = next } },
+  headerSection(container) {
+    const label = document.createElement('strong')
+    label.textContent = 'App settings'
+    container.append(label)
+  },
+})
+
+settings.update({ locale: 'ja', tabs: ['connection', 'tasks'] })
+// When removing the settings UI:
+settings.unmount()
+```
+
+Pass a dedicated, empty host element. `update(patch)` shallow-merges props and
+re-renders without remounting; pass `undefined` to clear an optional prop.
+`initialTab` selects the tab on mount, while `tabs` controls visibility and
+order. `unmount()` releases the UI and its subscriptions; repeated calls and
+updates after unmount are no-ops. To show a dismissible modal, pass an
+`onClose` callback that unmounts it or asks the host to close it.
+
+`DomLlmSettingsProps` has the same non-slot props as `LlmSettingsProps`,
+including controlled `config` / `onConfigChange`, `configStore`, fetchers
+and adapters. Its slot props use DOM callbacks instead of Preact nodes:
+
+```ts
+type DomSlot<C = void> = (container: HTMLElement, ctx: C) => void | (() => void)
+
+// DomLlmSettingsProps slot fields
+headerSection?: DomSlot
+extraSections?: DomSlot<{ tab: LlmSettingsTab }>
+sharingPanel?: DomSlot<LlmSettingsSharingContext> // { config: SharedLlmConfigV1 }
+```
+
+Each slot receives its own div, with an undefined context for the header.
+The extra slot receives the currently selected tab; the sharing slot replaces
+the default Sharing content and is only mounted while Sharing is selected.
+Return an optional cleanup callback for listeners, timers or another UI
+framework's root. When the callback identity or its context changes, the
+previous cleanup runs, the container's children are cleared, and the slot
+is called again. Cleanup also runs when the slot is removed or unmounted.
+
+### React example
+
+Mount once per host lifecycle using `useEffect`, then update props on changes:
+
+```tsx
+import { useEffect, useRef } from 'react'
+import {
+  mountLlmSettings, type DomLlmSettingsHandle, type LlmSettingsLocalAdapter,
+} from '@tik-choco/mistai/dom'
+import '@tik-choco/mistai/ui.css'
+
+function Settings({ localSettings, title }: {
+  localSettings: LlmSettingsLocalAdapter
+  title: string
+}) {
+  const host = useRef<HTMLDivElement>(null)
+  const handle = useRef<DomLlmSettingsHandle | null>(null)
+
+  useEffect(() => {
+    const instance = mountLlmSettings(host.current!, { tasks: [], localSettings })
+    handle.current = instance
+    return () => {
+      instance.unmount()
+      handle.current = null
+    }
+  }, [localSettings])
+
+  useEffect(() => {
+    handle.current?.update({ title })
+  }, [title, localSettings])
+
+  return <div ref={host} />
+}
+```
+
+The DOM entry point bundles Preact internally, so the host does not need to
+install Preact. Do not mix it with `@tik-choco/mistai/preact` on the same
+screen: doing so loads two copies of Preact. Preact apps should use
+`@tik-choco/mistai/preact` instead. The DOM bundle shares the core modules
+with the root entry point, including catalog state and room consumers.
 
 ## Preact
 

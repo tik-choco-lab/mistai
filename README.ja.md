@@ -116,6 +116,7 @@ room.onMessage((fromId, bytes) => {
 | --- | --- |
 | `@tik-choco/mistai` | プロトコル、consumer/provider サービス、音声、OpenAI クライアント、トンネル、ノードファサード |
 | `@tik-choco/mistai/preact` | フック、ステータス・ログのコンポーネント、共通設定画面 |
+| `@tik-choco/mistai/dom` | Preact 不要の命令的 API による共通設定画面 |
 | `@tik-choco/mistai/llm-config` | localStorage 上のアプリ横断 LLM 設定 |
 | `@tik-choco/mistai/identity` | DID 委譲チェーン |
 

@@ -3,8 +3,6 @@ import type { ComponentChildren } from 'preact';
 import { createContext } from 'preact';
 import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { createProvider, patchProvider, deleteProvider, setDefaultModel, setVoiceConfig, isNetworkProviderBaseUrl, networkProviderBaseUrl, roomIdFromBaseUrl, providerKind, type LlmConfigStore, type LlmProviderV1, type ModelRefV1, type SharedLlmConfigV1, type VoiceConfigV1 } from '../llm-config.js';
-import type { ModelListFetcher } from '../model-catalog.js';
-import type { VoiceListFetcher } from '../room-provider.js';
 import { LlmEnvironmentProvider, useLlmEnvironment } from './environment.js';
 import { isTtsSpeed } from '../protocol.js';
 import { ModelPicker, useLiveModels } from './ModelPicker.js';
@@ -17,45 +15,27 @@ import { SettingsTabs, tabPanelProps, useTabPrefix } from './SettingsTabs.js';
 import { AddConnectionPopup, focusProviderCard } from './AddConnectionPopup.js';
 import { AnimatedDisclosure, motionOptions, useAnimatedItems } from './SettingsMotion.js';
 import { useLlmConfig, useModelFetchStatus, useNetworkConsumerStatusWithTimestamp } from './hooks.js';
-import { SettingsI18nContext, useSettingsI18n, type LlmSettingsLocale, type LlmSettingsMessages } from './i18n.js';
+import { SettingsI18nContext, useSettingsI18n } from './i18n.js';
 import { buildTtsVoiceOptionValues, resolveTtsVoiceOptions } from './voice-options.js';
-import type { LlmLocalSettings, LlmSettingsLocalAdapter, LlmSettingsTask, LlmSettingsVoiceAdapter, LlmSettingsMicAdapter } from './types.js';
+import type { LlmLocalSettings, LlmSettingsVoiceAdapter, LlmSettingsMicAdapter } from './types.js';
+import type { LlmSettingsBaseProps, LlmSettingsTab, LlmSettingsSharingContext } from './settings-types.js';
 import { ChevronDown, X } from './icons.js';
 export * from './types.js';
 export * from './voice-options.js';
 export { LLM_SETTINGS_MESSAGES, type LlmSettingsLocale, type LlmSettingsMessages } from './i18n.js';
 
-export type LlmSettingsTab = 'connection' | 'tasks' | 'sharing';
-export interface LlmSettingsSharingContext { config: SharedLlmConfigV1; }
+export type { LlmSettingsTab, LlmSettingsSharingContext } from './settings-types.js';
 const DEFAULT_TABS: readonly LlmSettingsTab[] = ['connection', 'tasks', 'sharing'];
 function visibleTabs(tabs?: LlmSettingsTab[]): readonly LlmSettingsTab[] {
   return Array.isArray(tabs) && tabs.length > 0 && [...tabs].every(tab => DEFAULT_TABS.includes(tab)) && new Set(tabs).size === tabs.length ? tabs : DEFAULT_TABS;
 }
 
-export interface LlmSettingsProps {
-  tasks: LlmSettingsTask[];
-  localSettings: LlmSettingsLocalAdapter;
-  voice?: LlmSettingsVoiceAdapter;
-  mic?: LlmSettingsMicAdapter;
-  locale?: LlmSettingsLocale;
-  messages?: Partial<LlmSettingsMessages>;
+export interface LlmSettingsProps extends LlmSettingsBaseProps {
   extraSections?: ComponentChildren | ((tab: LlmSettingsTab) => ComponentChildren);
   /** App controls above the tab bar, such as a UI-language selector. */
   headerSection?: ComponentChildren;
-  config?: SharedLlmConfigV1;
-  onConfigChange?(config: SharedLlmConfigV1): void;
-  configStore?: LlmConfigStore;
-  fetchModels?: ModelListFetcher;
-  fetchVoices?: VoiceListFetcher;
-  autoFetch?: boolean;
-  onClose?(): void;
-  initialTab?: LlmSettingsTab;
-  /** Visible tabs, in display order. Defaults to all three. */
-  tabs?: LlmSettingsTab[];
   /** Replace the default Sharing panel, without affecting Room services. */
   sharingPanel?: ComponentChildren | ((ctx: LlmSettingsSharingContext) => ComponentChildren);
-  title?: string;
-  className?: string;
 }
 function ProviderField({ label, value, commit, type = 'text' }: { label: string; value: string; commit(value: string): string | undefined; type?: string }) {
   const { t } = useSettingsI18n();

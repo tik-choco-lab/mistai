@@ -115,6 +115,7 @@ room.onMessage((fromId, bytes) => {
 | --- | --- |
 | `@tik-choco/mistai` | 协议、消费方/提供方服务、语音、OpenAI 客户端、隧道、节点门面 |
 | `@tik-choco/mistai/preact` | 钩子、状态与日志组件、共用设置界面 |
+| `@tik-choco/mistai/dom` | 无需安装 Preact 的命令式共用设置界面 |
 | `@tik-choco/mistai/llm-config` | localStorage 中跨应用共享的 LLM 配置 |
 | `@tik-choco/mistai/identity` | DID 委派链 |
 
