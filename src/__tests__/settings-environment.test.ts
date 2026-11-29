@@ -189,7 +189,7 @@ it('caches the localStorage snapshot across renders and unchanged notifications'
   for (let tick = 1; tick <= 10; tick++) act(() => render(h(Host, { tick }), container));
   expect(get).toHaveBeenCalledTimes(reads);
   expect(current).toBe(first);
-  const notify = () => act(() => window.dispatchEvent(new StorageEvent('storage', { key: LLM_CONFIG_KEY })));
+  const notify = () => act(() => { window.dispatchEvent(new StorageEvent('storage', { key: LLM_CONFIG_KEY })); });
   notify();
   act(() => render(h(Host, { tick: 11 }), container));
   expect(current).toBe(first);
@@ -257,7 +257,7 @@ function expectActive(tabs: HTMLButtonElement[], index: number, focused = false)
   if (focused) expect(document.activeElement).toBe(tabs[index]);
 }
 function press(tab: HTMLButtonElement, key: string) {
-  act(() => tab.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })));
+  act(() => { tab.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })); });
 }
 
 it('renders the specified tabs in order, falls back from a hidden initial tab and reacts to changes', () => {
