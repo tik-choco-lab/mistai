@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createSharedNodeScope, sharedNodeScopeId } from "../shared-node.js";
 import { FakeMistNode } from "./fake-node.js";
 import { Network, EVENT_RAW, DELIVERY_RELIABLE } from "../node.js";
@@ -236,8 +236,8 @@ describe("createSharedNodeScope", () => {
       await provider.join("room");
       expect(hellos()).toBe(afterFirst);
       consumer.destroy();
-      await new Promise(resolve => setTimeout(resolve, 0));
-      expect(hellos()).toBeGreaterThan(afterFirst);
+      // The successor signs its hello asynchronously after destroy().
+      await vi.waitFor(() => expect(hellos()).toBeGreaterThan(afterFirst));
     } finally { consumer.destroy(); provider.destroy(); }
   });
 
