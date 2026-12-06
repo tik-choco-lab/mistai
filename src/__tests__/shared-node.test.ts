@@ -4,6 +4,7 @@ import { FakeMistNode } from "./fake-node.js";
 import { Network, EVENT_RAW, DELIVERY_RELIABLE } from "../node.js";
 import { createDidIdentity } from "../identity/didKey.js";
 import { nodeIdForDid } from "../identity/mistl-sign.js";
+import { isDidHelloWire, PeerAuthSession } from "../identity/peer-auth.js";
 
 describe("createSharedNodeScope", () => {
   it("multiplexes every handle in a scope onto one real node (first nodeId wins)", async () => {
@@ -220,26 +221,63 @@ describe("createSharedNodeScope", () => {
 
   it("sends automatic DID handshake traffic once per shared node and room, handing over on leave", async () => {
     const identity = await createDidIdentity();
-    const realNodes: FakeMistNode[] = [];
-    const factory = createSharedNodeScope(nodeId => {
-      const node = new FakeMistNode(nodeId);
-      realNodes.push(node);
-      return node;
-    });
-    const hellos = () => realNodes[0].sent.filter(s => new TextDecoder().decode(s.payload as Uint8Array).includes("mistl-did-hello-v1")).length;
+    const node = new FakeMistNode(await nodeIdForDid(identity.did));
+    const factory = createSharedNodeScope(() => node);
+    const send = vi.spyOn(node, "sendMessage");
     const consumer = new Network({ createNode: factory, peerAuth: { identity } });
     const provider = new Network({ createNode: factory, peerAuth: { identity } });
     try {
       await consumer.join("room");
-      const afterFirst = hellos();
-      expect(afterFirst).toBeGreaterThan(0);
+      expect(send).toHaveBeenCalledExactlyOnceWith(null, expect.any(Uint8Array), DELIVERY_RELIABLE, "room");
+      expect(isDidHelloWire(send.mock.calls[0][1])).toBe(true);
       await provider.join("room");
-      expect(hellos()).toBe(afterFirst);
+      expect(send).toHaveBeenCalledTimes(1);
+
+      const handoff = new Promise<Uint8Array>(resolve => {
+        send.mockImplementationOnce((_peer, payload) => resolve(payload));
+      });
       consumer.destroy();
-      // The successor's hello is signed asynchronously (WebCrypto), so a single
-      // macrotask is not enough under load; wait until it lands.
-      await vi.waitFor(() => expect(hellos()).toBeGreaterThan(afterFirst), { timeout: 2000, interval: 5 });
+      expect(isDidHelloWire(await handoff)).toBe(true);
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(send).toHaveBeenLastCalledWith(null, expect.any(Uint8Array), DELIVERY_RELIABLE, "room");
+      expect(node.leftRooms).toEqual([]);
     } finally { consumer.destroy(); provider.destroy(); }
+  });
+
+  it("announces only once when the first DID sender leaves before the shared room is ready", async () => {
+    const identity = await createDidIdentity();
+    let finishJoin!: () => void;
+    const roomReady = new Promise<void>(resolve => { finishJoin = resolve; });
+    class PendingRoomNode extends FakeMistNode {
+      async joinRoomAsync(roomId: string): Promise<void> {
+        super.joinRoom(roomId);
+        await roomReady;
+      }
+    }
+    const node = new PendingRoomNode(await nodeIdForDid(identity.did));
+    const factory = createSharedNodeScope(() => node);
+    const consumer = new Network({ createNode: factory, peerAuth: { identity } });
+    const provider = new Network({ createNode: factory, peerAuth: { identity } });
+    const tick = vi.spyOn(PeerAuthSession.prototype, "tick");
+    try {
+      const consumerJoin = consumer.join("room");
+      await vi.waitFor(() => expect(node.joinedRooms).toEqual(["room"]));
+      const providerJoin = provider.join("room");
+      await vi.waitFor(() => expect(provider.currentRoomId).toBe("room"));
+
+      consumer.destroy();
+      finishJoin();
+      await Promise.all([consumerJoin, providerJoin]);
+      await Promise.all(tick.mock.results.map(result => result.value));
+
+      expect(node.sent.filter(message => isDidHelloWire(message.payload))).toHaveLength(1);
+      expect(node.leftRooms).toEqual([]);
+    } finally {
+      consumer.destroy();
+      provider.destroy();
+      finishJoin();
+      tick.mockRestore();
+    }
   });
 
   it("enforces the required id at init even if another handle initializes first", async () => {

@@ -119,6 +119,7 @@ export class Network {
   private readonly peerAuth?: PeerAuthOptions;
   private readonly selfDid?: string;
   private auth: PeerAuthSession | undefined;
+  private authStarted = false;
   private readonly presenter?: CapabilityPresenter;
   private readonly issued?: IssuedCapabilityStore;
   private readonly presented = new PresentedCapabilityStore(() => Date.now(), () => performance.now());
@@ -195,6 +196,7 @@ export class Network {
     if (this.peerAuth) {
       this.auth = new PeerAuthSession({
         identity: this.peerAuth.identity, node: nodeId,
+        canSendHello: room => this.isAuthSender(room),
         transport: {
           sendDirect: (room, peer, data) => this.sendAuth(room, peer, data, true),
           broadcast: (room, data) => this.sendAuth(room, null, data, true),
@@ -263,6 +265,7 @@ export class Network {
       if (this.peerAuth && node.joinRoomAsync) await node.joinRoomAsync(roomId);
       else await node.joinRoom(roomId);
       if (active()) {
+        this.authStarted = this.auth !== undefined;
         await this.auth?.start();
         if (active()) this.issued?.start();
       }
@@ -305,8 +308,11 @@ ${this.selfDid}`; }
     const wasSender = list[0] === this;
     const rest = list.filter(network => network !== this);
     if (rest.length) rooms.set(key, rest); else rooms.delete(key);
-    // The successor already holds verified state; announce it right away.
-    if (wasSender && rest[0]) void rest[0].auth?.tick().catch(error => rest[0].peerAuth?.onError?.(error));
+    // A successor still joining the room will announce itself at startup.
+    const successor = rest[0];
+    if (wasSender && successor?.authStarted) {
+      void successor.auth?.tick().catch(error => successor.peerAuth?.onError?.(error));
+    }
   }
 
   private issuers(service?: CapabilityService): readonly string[] {
@@ -448,6 +454,7 @@ ${this.selfDid}`; }
     this.pending.clear();
     this.auth?.dispose();
     this.auth = undefined;
+    this.authStarted = false;
     this.issued?.stop();
     this.node?.leaveRoom();
     this.node = null;

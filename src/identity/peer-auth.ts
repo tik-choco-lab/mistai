@@ -263,6 +263,8 @@ export interface PeerAuthSessionOptions {
   /** Local node id; must equal what the transport reports as our sender id. */
   node: string;
   transport: PeerAuthTransport;
+  /** Whether this session owns outgoing hello traffic for the room. */
+  canSendHello?(room: string): boolean;
   timers?: PeerAuthTimers;
   onVerifiedChange?(change: VerifiedPeerChange): void;
   /** Called on rejected hellos (diagnostics only). */
@@ -436,6 +438,7 @@ export class PeerAuthSession {
 
   private async broadcastHello(room: string): Promise<void> {
     try {
+      if (this.options.canSendHello?.(room) === false) return;
       const hello = await createDidHello({ identity: this.options.identity, room, node: this.options.node, re: false, now: this.timers.now() });
       if (!this.disposed && this.rooms.has(room)) await this.options.transport.broadcast(room, encodeDidHello(hello));
     } catch (error) {
@@ -445,6 +448,7 @@ export class PeerAuthSession {
 
   private async sendHello(room: string, node: string, re: boolean): Promise<void> {
     try {
+      if (this.options.canSendHello?.(room) === false) return;
       const hello = await createDidHello({ identity: this.options.identity, room, node: this.options.node, re, now: this.timers.now() });
       if (!this.disposed && this.rooms.has(room)) await this.options.transport.sendDirect(room, node, encodeDidHello(hello));
     } catch (error) {
