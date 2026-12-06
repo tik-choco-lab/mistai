@@ -6,6 +6,7 @@ import { ProviderService, rejectLlmRequest, ProviderAuthorizer, ProviderUsageMet
 import { VoiceProviderService, rejectVoiceRequest, createVoiceInferenceLimiter, MAX_ADVERTISED_VOICES } from './voice-provider.js';
 import { OaiTunnelProvider, type OaiUpstreamResolver } from './tunnel.js';
 import { resolveOaiEndpoint, type OaiFamily } from './oai-endpoints.js';
+import { adaptChatRequest } from './provider-compat.js';
 import { getRoomConsumers, type RoomConsumers } from './rooms.js';
 import type { ProviderHelloMsg, ModelInfo } from './protocol.js';
 import { isTtsSpeed, TOOLS_SERVICE, OAI_TUNNEL_SERVICE, OAI_CHAT_SERVICE, OAI_RESPONSES_SERVICE, OAI_COMPLETIONS_SERVICE, OAI_MULTIPART_SERVICE } from './protocol.js';
@@ -56,9 +57,11 @@ export function roomOaiUpstream(config: SharedLlmConfigV1, shared: ModelRefV1[])
     if (!target) return null;
     // The tunnel performs JSON, multipart and catalog-path model substitution.
     // Only the legacy direct two-argument adapter retains its old body transform.
-    return { baseUrl: target.baseUrl, apiKey: target.apiKey, model: target.model, ...(!context && ['/chat/completions', '/embeddings', '/systemone'].includes(path) ? { rewriteBody: (value: unknown) => {
+    const chat = path === '/chat/completions';
+    return { baseUrl: target.baseUrl, apiKey: target.apiKey, model: target.model, ...(chat ? { chatCompat: true } : {}), ...(!context && (chat || path === '/embeddings' || path === '/systemone') ? { rewriteBody: (value: unknown) => {
       const { temperature: _temperature, ...rest } = (value ?? {}) as Record<string, unknown>;
-      return { ...rest, model: target.model, ...(path === '/chat/completions' ? { stream: false } : {}) };
+      const body = { ...rest, model: target.model };
+      return chat ? adaptChatRequest({ ...body, stream: false }, { baseUrl: target.baseUrl, model: target.model }) : body;
     } } : {}) };
   };
 }

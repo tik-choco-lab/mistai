@@ -72,6 +72,7 @@ export {
 } from "./voice-provider.js";
 
 export * from "./openai.js";
+export { adaptChatRequest, detectProviderKind, type ChatCompatContext, type ChatProviderKind } from "./provider-compat.js";
 export * from "./decision.js";
 export * from "./node.js";
 export * from "./client.js";
