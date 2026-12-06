@@ -354,6 +354,7 @@ describe("isFailoverEligible (exported retry policy)", () => {
 
 describe("ConsumerClient failover", () => {
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -412,28 +413,27 @@ describe("ConsumerClient failover", () => {
   });
 
   it("retries once on request timeout, then succeeds against the other provider", async () => {
+    vi.useFakeTimers();
     vi.spyOn(Math, "random").mockReturnValue(0);
-    const { client, nodes } = makeClient({ requestTimeoutMs: 30, retry: true });
+    const requestTimeoutMs = 30;
+    const { client, nodes } = makeClient({ requestTimeoutMs, retry: true });
     await client.connect("room1");
     const node = nodes[0];
     node.emit(EVENT_RAW, "A", encode({ v: 1, type: "provider_hello", services: ["chat"] }));
     node.emit(EVENT_RAW, "B", encode({ v: 1, type: "provider_hello", services: ["chat"] }));
 
-    const promise = client.requestChat("room1", [{ role: "user", content: "hi" }]);
+    const result = Promise.allSettled([client.requestChat("room1", [{ role: "user", content: "hi" }])]);
     await flushMicrotasks();
-    expect(chatRequests(node)).toHaveLength(1);
+    expect(chatRequests(node).map((req) => req.toId)).toEqual(["A"]);
 
-    // Let the 30ms request timeout fire for real (no fake timers here to
-    // keep this test simple); A never responds.
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    // Expire A's request while leaving B's timeout pending.
+    await vi.advanceTimersByTimeAsync(requestTimeoutMs);
 
     const reqs = chatRequests(node);
-    expect(reqs).toHaveLength(2);
-    expect(reqs[0].toId).toBe("A");
-    expect(reqs[1].toId).toBe("B");
+    expect(reqs.map((req) => req.toId)).toEqual(["A", "B"]);
 
     node.emit(EVENT_RAW, "B", encode({ v: 1, type: "llm_response_done", id: reqs[1].msg.id, content: "ok" }));
-    await expect(promise).resolves.toBe("ok");
+    expect(await result).toEqual([{ status: "fulfilled", value: "ok" }]);
   });
 
   it("retries once on an unsupported_service error, then succeeds against the other provider", async () => {

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createSharedNodeScope, sharedNodeScopeId } from "../shared-node.js";
 import { FakeMistNode } from "./fake-node.js";
 import { Network, EVENT_RAW, DELIVERY_RELIABLE } from "../node.js";
@@ -236,8 +236,9 @@ describe("createSharedNodeScope", () => {
       await provider.join("room");
       expect(hellos()).toBe(afterFirst);
       consumer.destroy();
-      await new Promise(resolve => setTimeout(resolve, 0));
-      expect(hellos()).toBeGreaterThan(afterFirst);
+      // The successor's hello is signed asynchronously (WebCrypto), so a single
+      // macrotask is not enough under load; wait until it lands.
+      await vi.waitFor(() => expect(hellos()).toBeGreaterThan(afterFirst), { timeout: 2000, interval: 5 });
     } finally { consumer.destroy(); provider.destroy(); }
   });
 
