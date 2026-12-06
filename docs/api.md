@@ -17,9 +17,15 @@ TypeScript entry points. See [README](../README.md) for usage and migration note
 
 Existing protocol (`encode` / `decode`), consumer/provider services,
 `ConsumerClient`, `Network`, voice services, OpenAI client and tunnel remain
-available. `streamChatCompletion(config, messages, onDelta?, fetchFn?, toolOptions?)` sends
-`reasoning_effort` when configured, including explicit `none`; it never sends
-temperature. `fetchModels` and `fetchVoices` discover HTTP catalogs.
+available. `streamChatCompletion(config, messages, onDelta?, fetchFn?, toolOptions?)` adapts
+a configured `reasoningEffort` (including `none`) to the upstream and model, so
+`reasoning_effort` may be converted or omitted; it never sends temperature. If
+the upstream rejects a parameter with HTTP 400, it resends once. The optional
+`config.providerKind` (`'openai' | 'ollama' | 'generic'`) overrides detection
+from `baseUrl`. `adaptChatRequest(body, { baseUrl, model?, providerKind? })` and
+`detectProviderKind(baseUrl)` are exported for custom relays; see
+[chat parameter compatibility](provider-compat.md). `fetchModels` and
+`fetchVoices` discover HTTP catalogs.
 
 New model catalog:
 
@@ -120,7 +126,9 @@ inputs and media endpoints.** Raw SSE has separate capability negotiation.
 and `ConsumerService.request(providerId, messages, { model?, reasoningEffort?, onDelta?, timeoutMs? })`
 send optional `llm_request.reasoning_effort`. Wire v1 is unchanged. Known values
 are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; all strings,
-including unknown future values, pass through unchanged. Invalid non-string
+including unknown future values, pass through the wire unchanged. Conversion for
+the upstream happens only at the provider's HTTP request
+([rules](provider-compat.md)). Invalid non-string
 wire values reject the message. A present value overrides the provider
 default; an omitted value uses the default. Old providers ignore the field and
 keep streaming, but cannot apply the requested effort.
@@ -292,8 +300,9 @@ New provider:
 
 - `RoomProviderService({ config, roomProvide, consumers?, reasoningEffort?,
   maxLogEntries?, fetchVoices? })`: `update(options)`, `subscribe(cb)`, `states`, `destroy()`.
-  Request effort is forwarded upstream as `reasoning_effort`; its absence uses
-  the service's current `reasoningEffort` default (including after `update`).
+  Request effort is sent upstream as `reasoning_effort`, adapted to the upstream
+  and model ([rules](provider-compat.md)); its absence uses the service's current
+  `reasoningEffort` default (including after `update`).
   `fetchVoices?: VoiceListFetcher` overrides HTTP discovery for Room voice
   advertisements. This is also available in `useRoomProviders(options)`.
   The callback type is `VoiceListFetcher = (provider: LlmProviderV1, options:
@@ -315,7 +324,9 @@ New provider:
 - `roomOaiUpstream(config, shared)`: resolves room-shared targets for the OAI
   tunnel. The tunnel itself enforces the endpoint policy; actual available paths
   depend on the resolver and the selected upstream. `ROOM_OAI_SERVICES` lists
-  its advertised OAI service names.
+  its advertised OAI service names. For `/chat/completions` it sets
+  `OaiUpstream.chatCompat`, so relayed parameters are adapted and a rejected one
+  is resent once. Custom resolvers are unaffected unless they set it.
 
 ### OAI tunnel and media jobs
 

@@ -23,6 +23,7 @@ import {
 import { createVoiceInferenceLimiter, type VoiceInferenceLimiter } from "./voice-provider.js";
 import type { ProviderUsageRecord } from "./provider.js";
 import { parseSse } from "./sse.js";
+import { sendChatWithCompat } from "./provider-compat.js";
 
 export { OAI_CHUNK_SIZE, MAX_OAI_BASE64_CHARS } from "./oai-chunks.js";
 export type { JobHandle } from "./oai-jobs.js";
@@ -701,6 +702,9 @@ export interface OaiUpstream {
   apiKey: string;
   /** Resolved upstream model, needed for raw multipart and motion catalog paths. */
   model?: string;
+  /** Adapt chat completion parameters to this upstream and resend once if a
+   * 400 rejects one (see provider-compat). Off for custom resolvers by default. */
+  chatCompat?: boolean;
   /** Legacy host callback; when model is supplied it takes precedence. */
   rewriteBody?: (body: unknown) => unknown;
   /** Optional explicitly trusted HTTPS origins for image artifact URLs. */
@@ -1067,7 +1071,9 @@ export class OaiTunnelProvider {
         if (meta.contentType === OAI_STREAM_CONTENT_TYPE) outgoingMeta = { ...meta, contentType: "application/json" };
       }
       if (recordUsage && textOutput(policy)) outputChars = UNKNOWN_OUTPUT;
-      const response = await this.forward(upstream, policy, outgoingMeta, payload, signal);
+      const response = upstream.chatCompat && policy.family === "chat" && typeof payload === "string"
+        ? await this.forwardChat(upstream, policy, outgoingMeta, payload, signal)
+        : await this.forward(upstream, policy, outgoingMeta, payload, signal);
       if (!success(response.status)) outputChars = 0;
       const contentType = response.headers.get("content-type") ?? "application/octet-stream";
       if (streaming && isOaiSseContentType(contentType) && response.body) {
@@ -1127,6 +1133,22 @@ export class OaiTunnelProvider {
       // already sent into a second wire error.
       try { recordUsage?.(outputChars); } catch { /* Host recorder failure. */ }
     }
+  }
+
+  /** Applies parameter adaptation as member edits, so untouched raw JSON
+   * (such as large integers) is forwarded byte for byte. */
+  private forwardChat(upstream: OaiUpstream, policy: OaiEndpointPolicy, meta: OaiRequestMetadata,
+    payload: string, signal: AbortSignal): Promise<Response> {
+    let body: Record<string, unknown> | undefined;
+    try { body = asObject(JSON.parse(payload)); } catch { /* Non-JSON custom body. */ }
+    if (!body) return this.forward(upstream, policy, meta, payload, signal);
+    const original = body;
+    const model = typeof original.model === "string" ? original.model : upstream.model;
+    return sendChatWithCompat(original, { baseUrl: upstream.baseUrl, model }, adapted => {
+      const fields = new Map(Object.entries(adapted).filter(([key, value]) => original[key] !== value));
+      const removed = new Set(Object.keys(original).filter(key => !Object.hasOwn(adapted, key)));
+      return this.forward(upstream, policy, meta, rewriteJsonFields(payload, fields, removed), signal);
+    });
   }
 
   private async forward(upstream: OaiUpstream, policy: OaiEndpointPolicy, meta: OaiRequestMetadata,

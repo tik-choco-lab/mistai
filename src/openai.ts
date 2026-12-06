@@ -7,6 +7,7 @@
 
 import { MAX_TOOL_CALLS, requestUsesTools, type ChatMessage, type ToolCallOptions } from "./protocol.js";
 import { MistaiError } from "./errors.js";
+import { sendChatWithCompat, type ChatProviderKind } from "./provider-compat.js";
 
 // Use the same bounded, timeout-aware HTTP adapters for direct callers and
 // room providers; their config identifies the already-resolved upstream model.
@@ -17,6 +18,8 @@ export interface OpenAIConfig {
   apiKey: string;
   model?: string;
   reasoningEffort?: string;
+  /** Overrides the upstream kind guessed from baseUrl (see provider-compat). */
+  providerKind?: ChatProviderKind;
 }
 
 export type FetchFn = typeof fetch;
@@ -37,24 +40,26 @@ export async function streamChatCompletion(
   const url = `${config.baseUrl.replace(/\/+$/, "")}/chat/completions`;
   const toolAware = requestUsesTools(messages, toolOptions) || toolOptions.onToolCalls !== undefined;
 
+  const request = {
+    model: config.model,
+    messages: messages.map(m => m.role === "assistant" && m.content === "" && m.tool_calls !== undefined
+      ? { ...m, content: null } : m),
+    stream: true,
+    ...(config.reasoningEffort !== undefined ? { reasoning_effort: config.reasoningEffort } : {}),
+    ...(toolOptions.tools !== undefined ? { tools: toolOptions.tools } : {}),
+    ...(toolOptions.tool_choice !== undefined ? { tool_choice: toolOptions.tool_choice } : {}),
+  };
+
   let response: Response;
   try {
-    response = await fetchFn(url, {
+    response = await sendChatWithCompat(request, config, body => fetchFn(url, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${config.apiKey}`,
       },
-      body: JSON.stringify({
-        model: config.model,
-        messages: messages.map(m => m.role === "assistant" && m.content === "" && m.tool_calls !== undefined
-          ? { ...m, content: null } : m),
-        stream: true,
-        ...(config.reasoningEffort !== undefined ? { reasoning_effort: config.reasoningEffort } : {}),
-        ...(toolOptions.tools !== undefined ? { tools: toolOptions.tools } : {}),
-        ...(toolOptions.tool_choice !== undefined ? { tool_choice: toolOptions.tool_choice } : {}),
-      }),
-    });
+      body: JSON.stringify(body),
+    }));
   } catch (err) {
     throw new MistaiError("UPSTREAM_REQUEST_FAILED", `LLM API request failed: ${(err as Error).message}`);
   }

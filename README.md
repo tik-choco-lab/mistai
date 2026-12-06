@@ -122,13 +122,20 @@ peer auth and the separate server-side `@tik-choco/mistai/service-api` client.
 
 The task's effort is sent as optional `llm_request.reasoning_effort` on wire v1.
 Values `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, and unknown
-strings pass through unchanged. A present value overrides the provider default;
+strings pass through the wire unchanged. A present value overrides the provider default;
 absence keeps the default (`RoomProviderService`'s `reasoningEffort`). Old
 consumers still use that default, and old providers ignore the new field and
 stream normally, without applying the task's effort. For low-level providers,
 `ProviderService` passes effort as the optional fourth `LlmCallFn` argument;
 set `options.reasoningEffort` for a default or keep the default in your callback.
 Existing three-argument callbacks remain compatible.
+
+The value sent over HTTP depends on the upstream. For OpenAI and Ollama,
+`streamChatCompletion` and the room relay convert unsupported values (for
+example `none` becomes the model's lowest level) and omit the field for known
+non-reasoning models. Other OpenAI-compatible APIs receive the value as is. If
+an upstream rejects a parameter with HTTP 400, the request is resent once.
+See [chat parameter compatibility](docs/provider-compat.md).
 
 ## Decision models (System One)
 
@@ -211,7 +218,8 @@ The local adapter implements `get()` / `set(next)` and optionally `subscribe(cb)
 Persist these settings in the app's own storage; they are intentionally separate
 from the family-wide connection config. A task without `ref` follows the default.
 Reasoning values are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`;
-`none` is an explicit API value. Recents are deduplicated and capped at eight.
+`none` asks for no reasoning, or the lowest level a model offers. Recents are
+deduplicated and capped at eight.
 
 `voice.tts` and `voice.stt` enable their rows; their optional `get`/`set` adapters
 override shared voice storage. `voice.tts.voiceOptions` supplies an HTTP voice-list
