@@ -13,6 +13,8 @@
 // `tools` / `tool_choice` are never removed: that would silently change what the
 // caller asked for. mistai itself never adds temperature.
 
+import effortTable from "./reasoning-efforts.json" with { type: "json" };
+
 export type ChatProviderKind = "openai" | "ollama" | "generic";
 
 export interface ChatCompatContext {
@@ -24,46 +26,32 @@ export interface ChatCompatContext {
 
 type Body = Record<string, unknown>;
 
-const LADDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
-
-/** Model families, matched by prefix; the longest wins. [] = no reasoning. */
-type EffortTable = readonly (readonly [string, readonly string[]])[];
-const LMH = ["low", "medium", "high"];
-const OPENAI_EFFORTS: EffortTable = [
-  ["gpt-3.5", []], ["gpt-4", []], ["gpt-4o", []], ["gpt-4.1", []], ["gpt-4.5", []],
-  ["chatgpt-4o", []], ["gpt-5-chat", []], ["o1-mini", []], ["o1-preview", []],
-  ["o1", LMH], ["o3", LMH], ["o4-mini", LMH],
-  ["gpt-5", ["minimal", ...LMH]],
-  ["gpt-5-codex", LMH],
-  ["gpt-5-pro", ["high"]],
-  ["gpt-5.1", ["none", ...LMH]],
-  ["gpt-5.1-codex", LMH],
-  ["gpt-5.1-codex-max", [...LMH, "xhigh"]],
-  ["gpt-5.2", ["none", ...LMH, "xhigh"]],
-  ["gpt-5.2-codex", [...LMH, "xhigh"]],
-  ["gpt-5.2-pro", ["medium", "high", "xhigh"]],
-  ["gpt-5.3-codex", [...LMH, "xhigh"]],
-  ["gpt-5.4", ["none", ...LMH, "xhigh"]],
-  ["gpt-5.4-pro", ["medium", "high", "xhigh"]],
-];
-const OLLAMA_DEFAULT_EFFORTS = ["none", ...LMH];
-const OLLAMA_EFFORTS: EffortTable = [
-  ["llama2", []], ["llama3", []], ["llama3.1", []], ["llama3.2", []], ["llama3.3", []],
-  ["gemma2", []], ["gemma3", []], ["qwen2.5", []],
-  ["gpt-oss", LMH], // thinking cannot be switched off
-];
+// The accepted values per provider and model family live in
+// reasoning-efforts.json, which mistl reads too. [] = the model has no reasoning.
+interface ProviderEfforts {
+  unlisted: { efforts?: readonly string[] | null; alias?: Record<string, string> };
+  models: Record<string, readonly string[]>;
+}
+const TABLE = effortTable as unknown as {
+  ladder: readonly string[];
+  match: { stripPrefix: string; suffixSeparators: string };
+  providers: { openai: ProviderEfforts; ollama: ProviderEfforts };
+};
+const LADDER = TABLE.ladder;
+const OPENAI = TABLE.providers.openai;
+const OLLAMA = TABLE.providers.ollama;
 
 /** A family matches itself and its suffixed variants, never a sibling version
- * ("gpt-5" covers "gpt-5-mini" but not "gpt-5.1"). */
-function lookup(table: EffortTable, model: string): readonly string[] | undefined {
-  const name = model.replace(/^ft:/, "");
-  let best: EffortTable[number] | undefined;
-  for (const entry of table) {
-    const [family] = entry;
-    if (name !== family && !(name.startsWith(family) && "-:@".includes(name[family.length]))) continue;
-    if (!best || family.length > best[0].length) best = entry;
+ * ("gpt-5" covers "gpt-5-mini" but not "gpt-5.1"). The longest family wins. */
+function lookup(models: ProviderEfforts["models"], model: string): readonly string[] | undefined {
+  const { stripPrefix, suffixSeparators } = TABLE.match;
+  const name = model.startsWith(stripPrefix) ? model.slice(stripPrefix.length) : model;
+  let best: string | undefined;
+  for (const family of Object.keys(models)) {
+    if (name !== family && !(name.startsWith(family) && suffixSeparators.includes(name[family.length]))) continue;
+    if (best === undefined || family.length > best.length) best = family;
   }
-  return best?.[1];
+  return best === undefined ? undefined : models[best];
 }
 
 export function detectProviderKind(baseUrl: string): ChatProviderKind {
@@ -120,11 +108,14 @@ type Adapter = (body: Body, model: string, learned: Learned | undefined) => void
 const adapters: Record<ChatProviderKind, Adapter> = {
   openai(body, model, learned) {
     delete body.think;
-    const known = lookup(OPENAI_EFFORTS, model);
-    const supported = learned?.efforts ?? known;
+    const known = lookup(OPENAI.models, model);
+    const supported = learned?.efforts ?? known ?? OPENAI.unlisted.efforts;
     if (supported) setEffort(body, supported);
-    // Unlisted model: let the upstream decide, except for the non-OpenAI "max".
-    else if (body.reasoning_effort === "max") body.reasoning_effort = "xhigh";
+    // Unlisted model: let the upstream decide, except for values OpenAI never
+    // accepts (the table's alias, "max" becomes "xhigh").
+    else if (typeof body.reasoning_effort === "string" && Object.hasOwn(OPENAI.unlisted.alias ?? {}, body.reasoning_effort)) {
+      body.reasoning_effort = OPENAI.unlisted.alias![body.reasoning_effort];
+    }
     if (known?.length) rename(body, "max_tokens", "max_completion_tokens");
   },
   ollama(body, model, learned) {
@@ -134,7 +125,7 @@ const adapters: Record<ChatProviderKind, Adapter> = {
       if (typeof think === "boolean") body.reasoning_effort = think ? "medium" : "none";
       else if (typeof think === "string") body.reasoning_effort = think;
     }
-    setEffort(body, learned?.efforts ?? lookup(OLLAMA_EFFORTS, model) ?? OLLAMA_DEFAULT_EFFORTS);
+    setEffort(body, learned?.efforts ?? lookup(OLLAMA.models, model) ?? OLLAMA.unlisted.efforts ?? []);
     // reasoning_effort is what /v1 reads; `think: false` states the same intent
     // for servers that look at the native field (others ignore it).
     if (body.reasoning_effort === "none") body.think = false;
@@ -148,11 +139,14 @@ const adapters: Record<ChatProviderKind, Adapter> = {
 /** Returns a copy of a chat completions body adapted to the target. Only
  * top-level members change; untouched members keep their order. */
 export function adaptChatRequest(body: Body, context: ChatCompatContext): Body {
+  return adaptWith(body, context, learnedByTarget.get(targetKey(context, body)));
+}
+
+function adaptWith(body: Body, context: ChatCompatContext, learned: Learned | undefined): Body {
   const result = { ...body };
   const kind = context.providerKind && Object.hasOwn(adapters, context.providerKind)
     ? context.providerKind : detectProviderKind(context.baseUrl);
   const model = context.model ?? (typeof body.model === "string" ? body.model : "");
-  const learned = learnedByTarget.get(targetKey(context, body));
   adapters[kind](result, model, learned);
   if (learned) {
     for (const [from, to] of learned.renamed) rename(result, from, to);
@@ -172,9 +166,11 @@ const LIMIT_NAMES: Record<string, string> = { max_tokens: "max_completion_tokens
 
 const quoted = (text: string) => [...text.matchAll(/['"]([a-z]+)['"]/g)].map(match => match[1]);
 
-/** Records what a 400 body says about the sent request. False = not a
- * parameter rejection we understand. */
-function learn(errorText: string, sent: Body, key: string): boolean {
+/** Reads what a 400 body says about the sent request and returns it merged
+ * into a copy of what is already known. Nothing is recorded here: the caller
+ * keeps the result only after the adapted request has succeeded. Undefined =
+ * not a parameter rejection we understand. */
+function learn(errorText: string, sent: Body, known: Learned | undefined): Learned | undefined {
   let message = errorText, param: unknown, code: unknown;
   try {
     const json = JSON.parse(errorText) as { error?: unknown; message?: unknown } | null;
@@ -186,8 +182,7 @@ function learn(errorText: string, sent: Body, key: string): boolean {
     code = error?.code;
   } catch { /* Plain-text error body. */ }
 
-  const learned: Learned = learnedByTarget.get(key) ?? { removed: new Set(), renamed: new Map() };
-  const found = () => { learnedByTarget.set(key, learned); return true; };
+  const learned: Learned = { efforts: known?.efforts, removed: new Set(known?.removed), renamed: new Map(known?.renamed) };
   const reject = (name: string): boolean => {
     if (!Object.hasOwn(sent, name)) return false;
     if (Object.hasOwn(LIMIT_NAMES, name)) {
@@ -201,7 +196,7 @@ function learn(errorText: string, sent: Body, key: string): boolean {
   // Ollama: the model cannot think at all.
   if (/does not support thinking/i.test(message)) {
     const rejected = ["reasoning_effort", "reasoning", "think"].filter(reject);
-    return rejected.length > 0 && found();
+    return rejected.length > 0 ? learned : undefined;
   }
 
   // OpenAI "Supported values are: ..." / Ollama "invalid reasoning value".
@@ -212,38 +207,46 @@ function learn(errorText: string, sent: Body, key: string): boolean {
       ?? (/invalid reasoning value/i.test(message) ? "reasoning_effort" : undefined);
   if (name === "reasoning_effort" && list !== undefined && Object.hasOwn(sent, name)) {
     const efforts = quoted(list).filter(value => LADDER.includes(value));
-    if (!efforts.length) return false;
+    if (!efforts.length) return undefined;
     learned.efforts = efforts;
-    return found();
+    return learned;
   }
 
   const unrecognized = /Unrecognized request arguments? supplied:\s*([\w, ]+)/i.exec(message)?.[1];
   if (unrecognized) {
     const rejected = unrecognized.split(",").map(item => item.trim()).filter(reject);
-    return rejected.length > 0 && found();
+    return rejected.length > 0 ? learned : undefined;
   }
   const unsupported = code === "unsupported_parameter" || code === "unsupported_value"
     || /Unsupported (?:parameter|value):/i.test(message);
-  return unsupported && name !== undefined && reject(name) && found();
+  return unsupported && name !== undefined && reject(name) ? learned : undefined;
 }
 
 /**
  * Sends an adapted chat request. If the upstream rejects a parameter with a 400
  * (so nothing was generated or streamed), adapts again with what the error said
  * and resends exactly once. Any other response is returned untouched.
+ *
+ * What the error taught is remembered for later requests only if the resend
+ * succeeds. A way that failed is never recorded.
  */
 export async function sendChatWithCompat(
   body: Body,
   context: ChatCompatContext,
   send: (adapted: Body) => Promise<Response>,
 ): Promise<Response> {
-  const first = adaptChatRequest(body, context);
+  const key = targetKey(context, body);
+  const known = learnedByTarget.get(key);
+  const first = adaptWith(body, context, known);
   const response = await send(first);
   if (response.status !== 400) return response;
   const errorText = await response.clone().text().catch(() => "");
-  if (!learn(errorText, first, targetKey(context, body))) return response;
-  const second = adaptChatRequest(body, context);
+  const candidate = learn(errorText, first, known);
+  if (!candidate) return response;
+  const second = adaptWith(body, context, candidate);
   if (JSON.stringify(second) === JSON.stringify(first)) return response;
   void response.body?.cancel().catch(() => {});
-  return send(second);
+  const retried = await send(second);
+  if (retried.ok) learnedByTarget.set(key, candidate);
+  return retried;
 }

@@ -1,0 +1,72 @@
+{
+  "version": 1,
+  "description": "reasoning_effort values each upstream accepts, per provider and model family. Single source shared by mistai (TypeScript) and mistl (Rust). Matching, conversion and resend rules are in docs/provider-compat.md.",
+  "ladder": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+  "match": {
+    "stripPrefix": "ft:",
+    "suffixSeparators": "-:@"
+  },
+  "providers": {
+    "openai": {
+      "unlisted": { "efforts": null, "alias": { "max": "xhigh" } },
+      "models": {
+        "gpt-3.5": [],
+        "gpt-4": [],
+        "gpt-4o": [],
+        "gpt-4.1": [],
+        "gpt-4.5": [],
+        "chatgpt-4o": [],
+        "gpt-5-chat": [],
+        "o1-mini": [],
+        "o1-preview": [],
+        "o1": ["low", "medium", "high"],
+        "o3": ["low", "medium", "high"],
+        "o4-mini": ["low", "medium", "high"],
+        "gpt-5": ["minimal", "low", "medium", "high"],
+        "gpt-5-codex": ["low", "medium", "high"],
+        "gpt-5-pro": ["high"],
+        "gpt-5.1": ["none", "low", "medium", "high"],
+        "gpt-5.1-codex": ["low", "medium", "high"],
+        "gpt-5.1-codex-max": ["low", "medium", "high", "xhigh"],
+        "gpt-5.2": ["none", "low", "medium", "high", "xhigh"],
+        "gpt-5.2-codex": ["low", "medium", "high", "xhigh"],
+        "gpt-5.2-pro": ["medium", "high", "xhigh"],
+        "gpt-5.3-codex": ["low", "medium", "high", "xhigh"],
+        "gpt-5.4": ["none", "low", "medium", "high", "xhigh"],
+        "gpt-5.4-pro": ["medium", "high", "xhigh"]
+      }
+    },
+    "ollama": {
+      "unlisted": { "efforts": ["none", "low", "medium", "high"] },
+      "models": {
+        "llama2": [],
+        "llama3": [],
+        "llama3.1": [],
+        "llama3.2": [],
+        "llama3.3": [],
+        "gemma2": [],
+        "gemma3": [],
+        "qwen2.5": [],
+        "gpt-oss": ["low", "medium", "high"]
+      }
+    }
+  },
+  "examples": [
+    { "provider": "openai", "model": "gpt-5.1", "requested": "none", "sent": "none" },
+    { "provider": "openai", "model": "gpt-5.1", "requested": null, "sent": null },
+    { "provider": "openai", "model": "gpt-5.1", "requested": "low", "sent": "low" },
+    { "provider": "openai", "model": "gpt-5.3-codex", "requested": "none", "sent": "low" },
+    { "provider": "openai", "model": "gpt-5", "requested": "none", "sent": "minimal" },
+    { "provider": "openai", "model": "gpt-5-mini-2025-08-07", "requested": "none", "sent": "minimal" },
+    { "provider": "openai", "model": "gpt-5.2", "requested": "max", "sent": "xhigh" },
+    { "provider": "openai", "model": "gpt-4o", "requested": "none", "sent": null },
+    { "provider": "openai", "model": "ft:gpt-4o:org:x", "requested": "high", "sent": null },
+    { "provider": "openai", "model": "unlisted-model", "requested": "none", "sent": "none" },
+    { "provider": "openai", "model": "unlisted-model", "requested": "max", "sent": "xhigh" },
+    { "provider": "ollama", "model": "qwen3:8b", "requested": "none", "sent": "none" },
+    { "provider": "ollama", "model": "qwen3:8b", "requested": null, "sent": null },
+    { "provider": "ollama", "model": "qwen3:8b", "requested": "xhigh", "sent": "high" },
+    { "provider": "ollama", "model": "gpt-oss:20b", "requested": "none", "sent": "low" },
+    { "provider": "ollama", "model": "llama3.2:latest", "requested": "none", "sent": null }
+  ]
+}

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import effortTable from "../reasoning-efforts.json";
 import { streamChatCompletion } from "../openai.js";
 import { adaptChatRequest, detectProviderKind, resetChatCompatCache, sendChatWithCompat } from "../provider-compat.js";
 import { roomOaiUpstream, RoomProviderService } from "../room-provider.js";
@@ -205,6 +206,92 @@ describe("generic OpenAI-compatible APIs", () => {
     await expect(streamChatCompletion({ baseUrl: GENERIC, apiKey: "k", model: "m", reasoningEffort: "low" }, messages, undefined,
       fetchFn as unknown as typeof fetch, { onToolCalls: () => {} })).rejects.toThrow(/502/);
     expect(fetchFn).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("reasoning_effort: unspecified, none and low stay distinct", () => {
+  it.each([OPENAI, OLLAMA, GENERIC])("leaves an unspecified effort out on %s", async baseUrl => {
+    const { sent, chat } = upstream();
+    await chat(baseUrl, "gpt-5.3-codex");
+    await chat(baseUrl, "qwen3");
+    expect(sent).toHaveLength(2);
+    for (const body of sent) {
+      expect(body).not.toHaveProperty("reasoning_effort");
+      expect(body).not.toHaveProperty("think");
+    }
+  });
+
+  it("never sends none to a model that does not list it, and keeps an explicit low", async () => {
+    const { sent, chat } = upstream();
+    await chat(OPENAI, "gpt-5.3-codex", "none");
+    await chat(OPENAI, "gpt-5.3-codex", "low");
+    await chat(OPENAI, "gpt-5.3-codex");
+    expect(effortsSent(sent)).toEqual(["low", "low", undefined]);
+    expect(sent[2]).not.toHaveProperty("reasoning_effort");
+  });
+
+  it("sends none only where the model lists it", async () => {
+    const { sent, chat } = upstream();
+    await chat(OPENAI, "gpt-5.2", "none");
+    await chat(OPENAI, "gpt-5.2", "low");
+    expect(effortsSent(sent)).toEqual(["none", "low"]);
+  });
+});
+
+describe("shared reasoning-efforts.json", () => {
+  const baseUrls = { openai: OPENAI, ollama: OLLAMA } as const;
+  const { examples } = effortTable as unknown as { examples: { provider: keyof typeof baseUrls; model: string; requested: string | null; sent: string | null }[] };
+
+  it.each(examples.map(example => [`${example.provider} ${example.model} ${example.requested}`, example] as const))(
+    "%s", (_name, { provider, model, requested, sent }) => {
+      const adapted = adaptChatRequest({ model, ...(requested === null ? {} : { reasoning_effort: requested }) }, { baseUrl: baseUrls[provider] });
+      expect(adapted.reasoning_effort ?? null).toBe(sent);
+    });
+
+  it("only lists values from its own ladder", () => {
+    const table = effortTable as unknown as { ladder: string[]; providers: Record<string, { models: Record<string, string[]> }> };
+    for (const { models } of Object.values(table.providers)) {
+      for (const supported of Object.values(models)) expect(supported.every(value => table.ladder.includes(value))).toBe(true);
+    }
+  });
+});
+
+describe("resend after a reasoning_effort rejection", () => {
+  it("does not change a request the upstream accepts", async () => {
+    const { sent, chat } = upstream();
+    await chat(GENERIC, "future-model", "none");
+    await chat(GENERIC, "future-model", "none");
+    expect(effortsSent(sent)).toEqual(["none", "none"]);
+  });
+
+  it("resends once with a supported value after HTTP 400 on param reasoning_effort, then remembers it", async () => {
+    const { sent, fetchFn, chat } = upstream(unsupportedNone);
+    await expect(chat(GENERIC, "future-model", "none")).resolves.toBe("ok");
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+    expect(effortsSent(sent)).toEqual(["none", "low"]);
+    await chat(GENERIC, "future-model", "none");
+    expect(effortsSent(sent)).toEqual(["none", "low", "low"]);
+  });
+
+  it.each([
+    ["a second 400", () => fail({ message: "Unrecognized request argument supplied: reasoning_effort" })],
+    ["a server error", () => fail({ message: "overloaded" }, 503)],
+  ])("records nothing when the resend fails with %s", async (_name, reply) => {
+    const { sent, fetchFn, chat } = upstream(unsupportedNone, reply);
+    await expect(chat(GENERIC, "future-model", "none")).rejects.toThrow(/LLM API returned an error/);
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+    await chat(GENERIC, "future-model", "none");
+    expect(effortsSent(sent)).toEqual(["none", "low", "none"]);
+    expect(fetchFn).toHaveBeenCalledTimes(3);
+  });
+
+  it("records nothing when the resend cannot reach the upstream", async () => {
+    const { sent, fetchFn, chat } = upstream();
+    fetchFn.mockImplementationOnce(async (_url, init) => { sent.push(JSON.parse(init.body as string)); return unsupportedNone(); });
+    fetchFn.mockImplementationOnce(async (_url, init) => { sent.push(JSON.parse(init.body as string)); throw new Error("offline"); });
+    await expect(chat(OPENAI, "future-model", "none")).rejects.toThrow(/offline/);
+    await chat(OPENAI, "future-model", "none");
+    expect(effortsSent(sent)).toEqual(["none", "low", "none"]);
   });
 });
 

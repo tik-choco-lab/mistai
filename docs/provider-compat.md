@@ -38,25 +38,27 @@ unless the upstream rejects it (the legacy `rewriteBody` still removes it).
 lose the requested behavior; the upstream error is returned instead.
 The Responses API (`/responses`) is not adapted.
 
-## OpenAI model families
+## Supported efforts per model: `src/reasoning-efforts.json`
 
-A family matches itself and names that continue with `-`, `:` or `@`, so
-`gpt-5` covers `gpt-5-mini` but not `gpt-5.1`. The longest match wins.
+The values each provider and model family accepts are data, kept in one file:
+`src/reasoning-efforts.json` (published as
+`@tik-choco/mistai/reasoning-efforts.json`). mistai reads it at runtime, and
+mistl (`src/agent/llm.rs`) should read the same file, for example with
+`include_str!` and `serde_json`, instead of keeping its own table. Edit the
+file, not the code, to add or change a model.
 
-| Families | Supported efforts |
-| --- | --- |
-| `gpt-3.5`, `gpt-4`, `gpt-4o`, `gpt-4.1`, `gpt-4.5`, `chatgpt-4o`, `gpt-5-chat`, `o1-mini`, `o1-preview` | no reasoning |
-| `o1`, `o3`, `o4-mini`, `gpt-5-codex`, `gpt-5.1-codex` | low, medium, high |
-| `gpt-5` | minimal, low, medium, high |
-| `gpt-5-pro` | high |
-| `gpt-5.1` | none, low, medium, high |
-| `gpt-5.1-codex-max`, `gpt-5.2-codex`, `gpt-5.3-codex` | low, medium, high, xhigh |
-| `gpt-5.2`, `gpt-5.4` | none, low, medium, high, xhigh |
-| `gpt-5.2-pro`, `gpt-5.4-pro` | medium, high, xhigh |
+- `ladder`: all known values from lowest to highest, used to find the nearest.
+- `match`: a family matches itself and names that continue with one of
+  `suffixSeparators` (`-`, `:`, `@`), after `stripPrefix` (`ft:`) is removed. So
+  `gpt-5` covers `gpt-5-mini` but not `gpt-5.1`. The longest family wins.
+- `providers.<kind>.models`: family to supported efforts; `[]` = no reasoning.
+- `providers.<kind>.unlisted`: for a model that matches no family. `efforts` is
+  the assumed set (`null` = send as is, let the upstream decide); `alias` maps
+  values the provider never accepts (OpenAI: `max` becomes `xhigh`).
+- `examples`: input and expected output (`null` = omitted). Both
+  implementations should pass all of them.
 
-Ollama: `llama2`, `llama3` to `llama3.3`, `gemma2`, `gemma3` and `qwen2.5` have
-no reasoning; `gpt-oss` accepts low, medium, high; other models are assumed to
-accept none, low, medium, high.
+The `generic` kind has no entry: its requests are passed through.
 
 ## Conversion rules (openai and ollama)
 
@@ -65,8 +67,12 @@ accept none, low, medium, high.
   tie: `none` becomes the lowest level, `max` becomes `xhigh` or `high`.
 - Models without reasoning, and unrecognized values for a known set, send
   nothing.
-- An unlisted OpenAI model keeps the value, except that `max` becomes `xhigh`.
-- An omitted effort stays omitted.
+- An unlisted OpenAI model keeps the value, except for the table's `alias`
+  (`max` becomes `xhigh`).
+- Three cases are kept apart. An omitted effort stays omitted (and no `think`
+  appears). An explicit `none` is sent only where the model lists it, otherwise
+  it becomes the lowest listed value, or is dropped for a model without
+  reasoning. An explicit `low` or any other listed value is sent as is.
 
 ## Resend after a 400
 
@@ -80,9 +86,11 @@ streaming, when the error is one of:
 | Ollama `does not support thinking` | remove the reasoning fields |
 
 Only parameters that were actually sent are changed. `model`, `messages`,
-`tools` and other content fields are never touched. What was learned is kept in
-memory per `(baseUrl, model)` and applied to later requests, including generic
-upstreams. Direct callers of `rewriteBody` send their own requests, so they get
+`tools` and other content fields are never touched. What the error taught is
+kept in memory per `(baseUrl, model)` and applied to later requests, including
+generic upstreams, but only after the resend succeeded. If the resend fails
+(another 400, a server error or a network error), nothing is recorded and the
+next request starts from the table again. Direct callers of `rewriteBody` send their own requests, so they get
 the conversion but not the resend.
 
 ## Live check

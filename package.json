@@ -40,6 +40,7 @@
       "types": "./dist/service-api/index.d.ts",
       "default": "./dist/service-api/index.js"
     },
+    "./reasoning-efforts.json": "./dist/reasoning-efforts.json",
     "./ui.css": "./dist/preact/ui.css"
   },
   "files": [
