@@ -1,4 +1,4 @@
-# API reference (0.11.0-beta.2)
+# API reference
 
 The [complete exported value/type list](exports.md) is generated from the public
 TypeScript entry points. See [README](../README.md) for usage and migration notes.

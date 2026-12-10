@@ -37,8 +37,13 @@ TypeScript 製、ブラウザ向けです。トランスポートは同梱して
 ## 導入
 
 ```sh
-npm install @tik-choco/mistai
+npm view @tik-choco/mistai dist-tags        # latest = 安定版、next = ベータ
+npm install --save-exact @tik-choco/mistai@<latest>
 ```
+
+AI コーディングエージェントには [llms.txt](llms.txt) を読ませるか、[エージェントスキル](skills/README.md)を
+入れてください。UI もネットワークもなしで動作を確かめるには、クローンで
+`npm run build && npm run example:headless` を実行します（`OK headless room chat` と表示されれば成功）。
 
 `preact` は任意の peerDependency で、`/preact` サブパスを使うときだけ必要です。兄弟ディレクトリで
 ライブラリとアプリを並行開発する場合は `"file:../mistai"` にすると変更のたびに入れ直さずに済みます。

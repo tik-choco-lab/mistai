@@ -36,8 +36,13 @@
 ## 安装
 
 ```sh
-npm install @tik-choco/mistai
+npm view @tik-choco/mistai dist-tags        # latest = 稳定版，next = 测试版
+npm install --save-exact @tik-choco/mistai@<latest>
 ```
+
+使用 AI 编程代理时，让它读取 [llms.txt](llms.txt)，或安装[代理技能](skills/README.md)。
+无需 UI 和网络即可验证：在克隆的仓库中运行 `npm run build && npm run example:headless`，
+输出 `OK headless room chat` 即为成功。
 
 `preact` 是可选的 peerDependency，仅在使用 `/preact` 子路径时需要。若要在同级目录中同时开发库与应用，
 用 `"file:../mistai"` 可以免去每次改动后的重新安装 —— 请先在 mistai 目录里执行一次 `npm install`，

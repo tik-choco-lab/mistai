@@ -1,0 +1,44 @@
+# mistai
+
+> mistai (`@tik-choco/mistai`) is a TypeScript library for sharing LLM, TTS and STT access between peers in a room. One peer (the provider) holds the API key and model endpoint; other peers (consumers) send chat, speech and OpenAI-shaped requests to it over an injected peer-to-peer transport and never see the key. It also contains an OpenAI-compatible HTTP client, the shared model-connection config used by TikChoco apps, and optional Preact / DOM settings UI.
+
+mistai does not bundle a network. Apps inject a node that implements `MistNodeLike` (usually a pinned [MistLib](https://github.com/tik-choco-lab/mistlib) `MistNode`). The wire format is mistllm-wire v1, which mistl (Rust CLI) also speaks, so mistai apps and mistl share the same rooms.
+
+## When to use it
+
+- Use mistai to call an OpenAI-compatible endpoint from TypeScript with streaming, reasoning-effort adaptation and tool calls (`streamChatCompletion`), with or without rooms.
+- Use it to let browser apps share one model connection in a P2P room (`createRoomConsumers`, `requestRoomChat`, `RoomProviderService`).
+- Use it for the TikChoco shared model settings (`@tik-choco/mistai/llm-config`, `LlmSettings` from `/preact`, `mountLlmSettings` from `/dom`).
+- For raw P2P messaging without AI, use MistLib directly. To expose app functions to mistl as MCP tools, use [mistlib-mcp](https://github.com/tik-choco-lab/mistlib-mcp). For a ready-made provider or a local OpenAI-compatible API without writing code, use the [mistl](https://github.com/tik-choco/mistl) CLI (`mistl ai serve start`).
+
+## Install
+
+- `npm view @tik-choco/mistai dist-tags` shows the current stable (`latest`) and beta (`next`) versions. Install the stable one pinned: `npm install --save-exact @tik-choco/mistai@<latest>`.
+- ESM only, Node 20+ or a modern browser bundler. `preact` is an optional peer dependency needed only for `/preact`.
+- The npm package also contains this file, the `docs/` directory and the agent skill under `skills/`.
+
+## Entry points
+
+- `@tik-choco/mistai`: wire protocol, `Network`, `ConsumerClient`, `ProviderService`, room helpers (`createSharedNodeScope`, `createRoomConsumers`, `requestRoomChat`, `requestRoomTts`, `requestRoomStt`, `requestRoomOpenAi`), `RoomProviderService`, `streamChatCompletion`, `fetchModels`, `requestDecision`, errors (`MistaiError`).
+- `@tik-choco/mistai/llm-config`: shared connection config (`loadLlmConfig`, `createProvider`, `resolveModel`, `createMemoryLlmConfigStore`). The default store uses browser localStorage key `tc-shared-llm-config-v1`.
+- `@tik-choco/mistai/preact`: `LlmSettings`, hooks such as `useRoomProviders`. `@tik-choco/mistai/ui.css` styles it.
+- `@tik-choco/mistai/dom`: `mountLlmSettings` for non-Preact apps.
+- `@tik-choco/mistai/identity`: DID keys, peer authentication and signed capabilities.
+- `@tik-choco/mistai/service-api`: server-side client for the mistl Service API v1.
+
+## Verify without a UI
+
+- In a clone: `npm ci && npm run build && npm run example:headless`. It runs a provider and a consumer over an in-memory transport with a stub model and prints `OK headless room chat`. Copy `examples/headless-room-chat.mjs` as the starting point for a Node script or test.
+- `npm test` runs the unit tests; all transports there are in-memory.
+- Real peer discovery, NAT traversal and upstream model availability are not covered by these checks. Report them as not run unless you tested two real peers.
+
+## Documentation
+
+- [README](https://github.com/tik-choco-lab/mistai/blob/main/README.md): install, shared connections, rooms, settings UI, migrations, release process.
+- [API overview](https://github.com/tik-choco-lab/mistai/blob/main/docs/api.md): requests, tool calling, OAI tunnel, voice, identity, errors.
+- [Exported API](https://github.com/tik-choco-lab/mistai/blob/main/docs/exports.md): every export per entry point, generated from the source.
+- [Wire protocol](https://github.com/tik-choco-lab/mistai/blob/main/docs/protocol.md): mistllm-wire v1 messages and the OAI endpoint policy.
+- [Provider compatibility](https://github.com/tik-choco-lab/mistai/blob/main/docs/provider-compat.md): how reasoning effort and other parameters are adapted per upstream.
+- [Identity](https://github.com/tik-choco-lab/mistai/blob/main/docs/identity.md): DID peer authentication and capabilities.
+- [Agent skill](https://github.com/tik-choco-lab/mistai/blob/main/skills/mistai/SKILL.md): step-by-step integration and verification for coding agents.
+- [Releases and tags](https://github.com/tik-choco-lab/mistai/tags), [npm](https://www.npmjs.com/package/@tik-choco/mistai).

@@ -5,6 +5,7 @@
   "description": "Shared LLM Network library: wire protocol, consumer/provider services, voice (TTS/STT), OpenAI-compatible upstream client, and preact hooks.",
   "type": "module",
   "license": "MPL-2.0",
+  "keywords": ["llm", "openai", "p2p", "webrtc", "mistlib", "tts", "stt", "preact"],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/tik-choco-lab/mistai.git"
@@ -44,14 +45,19 @@
     "./ui.css": "./dist/preact/ui.css"
   },
   "files": [
-    "dist"
+    "dist",
+    "docs",
+    "examples",
+    "skills",
+    "llms.txt"
   ],
   "scripts": {
     "build": "node scripts/styles.mjs && tsc -p tsconfig.build.json && node scripts/build-dom.mjs && node -e \"require('fs').copyFileSync('src/preact/ui.css','dist/preact/ui.css')\" && node scripts/check-dom.mjs",
     "test": "vitest run",
     "prepare": "npm run build",
     "check:i18n": "npm run build && node scripts/check-i18n.mjs",
-    "api:list": "node scripts/export-list.mjs"
+    "api:list": "node scripts/export-list.mjs",
+    "example:headless": "node examples/headless-room-chat.mjs"
   },
   "devDependencies": {
     "esbuild": "^0.28.2",

@@ -1,4 +1,4 @@
-# mistai 0.10.5
+# mistai
 
 A TypeScript library for shared HTTP model connections and peer-to-peer AI rooms.
 Chat, TTS, STT and an OpenAI HTTP tunnel share one injected transport. Optional
@@ -10,6 +10,7 @@ Preact settings give apps the same Connections / Tasks / Sharing interface.
 0.10.3 keeps the model name visible in narrow pickers (the source label shrinks first) and labels "provider default" in ja/zh without English.
 0.10.4 stops the provider/consumer hello ping-pong.
 0.10.5 is the first npm release. It follows mistlib 0.7.1 event codes (peer connected 2, disconnected 3), adds the decision API client (`requestDecision`) and sorts model and voice lists alphabetically.
+0.11.0 adds tool calling, optional DID peer auth and capabilities, error codes, model metadata, binary/multipart/SSE/media jobs in the OAI tunnel, raw voice results, the `/service-api` and `/dom` entry points and an injectable config store. Chat requests no longer fail over automatically unless `retry` is set.
 See the [0.9 migration notes](#migration-from-09-to-010) for provider callbacks.
 The 0.9.0 **breaking 0.x release** replaced presets with `{ providerId, model }`
 references. Rooms are providers, and temperature is never sent upstream. See the
@@ -18,8 +19,13 @@ references. Rooms are providers, and temperature is never sent upstream. See the
 ## Install
 
 ```sh
-npm install @tik-choco/mistai
+npm view @tik-choco/mistai dist-tags        # latest = stable, next = beta
+npm install --save-exact @tik-choco/mistai@<latest>
 ```
+
+Using an AI coding agent? Point it at [llms.txt](llms.txt) or install the
+[agent skill](skills/README.md). To check the library without a UI or network, run
+`npm run build && npm run example:headless` in a clone; it prints `OK headless room chat`.
 
 Preact is an optional peer dependency used by `/preact`. To develop mistai next to an app,
 use `"file:../mistai"` and run `npm install` in mistai once so `prepare` builds `dist/`.
@@ -306,7 +312,7 @@ const task = {
 `presets`, `defaultPresetId` and `network` remain readable migration data and
 are written back unchanged by `saveLlmConfig`; unmigrated same-origin apps still
 need them. New code never changes them or silently rewrites dangling refs.
-The localStorage key and wire protocol remain v1; the library version is 0.10.3.
+The localStorage key and wire protocol remain v1.
 
 ## API and verification
 
