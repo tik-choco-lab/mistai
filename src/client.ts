@@ -525,7 +525,15 @@ export class ConsumerClient {
             if (msg.type === "provider_hello") {
               pendingSession.consumer.handleMessage(msg, fromId);
               const firstHello = !pendingSession.providers.has(fromId);
-              pendingSession.providers.set(fromId, { models: msg.models, modelInfo: msg.modelInfo, voices: msg.voices, services: helloServices(msg) });
+              const services = helloServices(msg);
+              if (services.length === 0) {
+                // An explicit empty list withdraws every service (e.g. the peer
+                // stopped providing but stays in the room as a consumer).
+                // In-flight requests are left to complete or time out.
+                if (pendingSession.providers.delete(fromId)) this.emitTableStatus(pendingSession);
+                return;
+              }
+              pendingSession.providers.set(fromId, { models: msg.models, modelInfo: msg.modelInfo, voices: msg.voices, services });
               // Providers answer consumer_hello; acknowledge only once per connection.
               if (firstHello) network.send(fromId, { v: 1, type: "consumer_hello" });
               this.resolveProviderWaiters(pendingSession);

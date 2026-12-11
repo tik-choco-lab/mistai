@@ -69,6 +69,10 @@ function provider(nodeScope: ReturnType<typeof createSharedNodeScope>, nodeId: s
       options.roomProvide.room.shared = [{ providerId: "http", model }];
       service.update(options);
     },
+    setEnabled(enabled: boolean) {
+      options.roomProvide.room.enabled = enabled;
+      service.update(options);
+    },
   };
 }
 
@@ -149,7 +153,8 @@ describe("hello regression", () => {
     const before = node.sent.length;
     node.emit(EVENT_RAW, "provider", encode({ v: 1, type: "provider_hello", services: ["tts"], models: ["later"], voices: ["alloy"] }));
     await flushMicrotasks();
-    const requests = node.sentMessages().slice(before);
+    // The empty hello withdrew the peer, so its re-announcement is acknowledged again.
+    const requests = node.sentMessages().slice(before).filter(s => s.msg?.type !== "consumer_hello");
     expect(requests).toHaveLength(1);
     expect(requests[0]).toMatchObject({ toId: "provider", msg: { type: "tts_request", model: "later" } });
     const request = requests[0].msg;
@@ -178,5 +183,47 @@ describe("hello regression", () => {
     wire.b.emit(EVENT_PEER_CONNECTED, "a", null, "test");
     expect(wire.drain()).toBeLessThanOrEqual(4);
     expect(pb.service.states.room.consumerCount).toBe(1);
+  });
+  it("withdraws a stopped provider whose shared node stays in the room", async () => {
+    const p = await pair();
+    p.drain();
+    expect(p.ca.status).toMatchObject({ phase: "connected", providers: [expect.objectContaining({ id: "b" })] });
+    // b's consumer keeps the shared node joined, so a never sees a disconnect.
+    p.pb.setEnabled(false);
+    p.drain();
+    expect(p.b.leftRooms).toEqual([]);
+    expect(p.ca.status.phase).toBe("searching");
+    const before = p.sent.length;
+    const vi_ = vi.useFakeTimers();
+    try {
+      const request = p.ca.requestChat("test", [{ role: "user", content: "hi" }]);
+      const settled = expect(request).rejects.toMatchObject({ code: "PROVIDER_NOT_FOUND" });
+      await vi_.advanceTimersByTimeAsync(10_000);
+      await settled;
+    } finally {
+      vi_.useRealTimers();
+    }
+    expect(p.sent.slice(before).some(s => s.msg?.type === "llm_request")).toBe(false);
+
+    // Re-enabling announces again and the provider is rediscovered.
+    p.pb.setEnabled(true);
+    await flushMicrotasks();
+    p.drain();
+    expect(p.ca.status).toMatchObject({ phase: "connected", providers: [expect.objectContaining({ id: "b", services: expect.arrayContaining(["chat"]) })] });
+    expect(p.pb.service.states.room.consumerCount).toBe(1);
+  });
+
+  it("drops a provider from the table on an empty services hello", async () => {
+    const node = new FakeMistNode("consumer");
+    const client = new ConsumerClient({ createNode: () => node });
+    cleanup.push(() => client.disconnect());
+    await client.connect("test");
+    node.emit(EVENT_RAW, "provider", encode({ v: 1, type: "provider_hello", services: ["chat"], models: ["m"] }));
+    expect(client.status).toMatchObject({ phase: "connected", models: ["m"] });
+    node.emit(EVENT_RAW, "provider", encode({ v: 1, type: "provider_hello", services: [] }));
+    expect(client.status.phase).toBe("searching");
+    // A legacy hello without services still means chat.
+    node.emit(EVENT_RAW, "provider", encode({ v: 1, type: "provider_hello" }));
+    expect(client.status).toMatchObject({ phase: "connected", providers: [expect.objectContaining({ services: ["chat"] })] });
   });
 });

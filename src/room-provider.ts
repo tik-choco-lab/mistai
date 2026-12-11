@@ -120,7 +120,12 @@ export class RoomProviderService {
       void s.auth.canDiscover(node).then(allowed => { if (allowed && !s.closed && s.state.peers.some(p => p.nodeId === node)) s.network.send(node, this.hello(id, s)); });
     }
   }
-  private stop(s: Session) { s.closed = true; s.voiceController?.abort(); s.auth.destroy(); s.tunnel.destroy(); s.network.destroy(); }
+  private stop(s: Session) {
+    // A shared node may stay in the room for this page's consumer, so peers
+    // see no disconnect. Withdraw every service explicitly (reveals nothing,
+    // so it is sent even under restricted discovery).
+    if (!s.closed && s.state.status === 'connected') { try { s.network.send(null, { v: 1, type: 'provider_hello', services: [] }); } catch { /* best effort */ } }
+    s.closed = true; s.voiceController?.abort(); s.auth.destroy(); s.tunnel.destroy(); s.network.destroy(); }
   update(options: RoomProviderOptions): void {
     this.options = options;
     const wanted = options.config.providers.filter(p => p.enabled !== false && providerKind(p) === 'room' && options.roomProvide[p.id]?.enabled && roomIdFromBaseUrl(p.baseUrl));
