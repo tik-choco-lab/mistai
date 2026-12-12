@@ -78,10 +78,10 @@ describe("ConsumerClient request control", () => {
     const first = client.requestChat("room", messages, { signal: abort.signal });
     const other = client.requestChat("room", messages);
     await flushMicrotasks();
-    expect(vi.getTimerCount()).toBe(2);
+    expect(vi.getTimerCount()).toBe(3); // two waits and one shared hello retry
     abort.abort("cancelled");
     await expect(first).rejects.toBe("cancelled");
-    expect(vi.getTimerCount()).toBe(1);
+    expect(vi.getTimerCount()).toBe(2);
     expect(remove).toHaveBeenCalledTimes(2); // join and provider wait
     hello(node, "provider");
     await flushMicrotasks();

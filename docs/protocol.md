@@ -22,7 +22,7 @@ The wire format, the OpenAI tunnel, and how a transport gets injected.
 | type | direction | contents |
 |---|---|---|
 | `provider_hello` | provider → all/peer | provider announcement. Optional `models: string[]`, `services: string[]`, `voices: string[]`, `modelInfo: Record<string, ModelInfo>` — all backward-compatible extensions |
-| `consumer_hello` | consumer → all/provider | consumer announcement (lets providers classify peers) |
+| `consumer_hello` | consumer → all/provider | consumer announcement (lets providers classify peers). Providers may throttle replies per peer (mistl: one per 5 s), so consumers repeat it every 2.5 s while a request is waiting for a provider |
 | `llm_request` | consumer → provider | `id`, `messages: ChatMessage[]`, optional `model`, `reasoning_effort: string`, `tools: JSON[]`, `tool_choice: string \| object` |
 | `llm_response_chunk` | provider → consumer | `id`, `delta`, optional `seq` (0-based, monotonic; absent = legacy arrival order) |
 | `llm_response_done` | provider → consumer | `id`, optional `content` (falls back to the consumer's accumulated deltas), optional complete `tool_calls: JSON[]` |

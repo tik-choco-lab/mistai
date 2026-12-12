@@ -18,6 +18,7 @@
 // first hello ever received.
 
 import { Network, type MistNodeLike, type PeerAuthOptions } from "./node.js";
+import { DiscoveryRetry } from "./discovery-retry.js";
 import { MistaiError, remoteErrorScope, type MistaiErrorCode } from "./errors.js";
 import { ConsumerService, type ConsumerRequestOptions } from "./consumer.js";
 import { VoiceConsumerService, type TtsRequestParams, type SttOptions, type SttResult, type VoiceConsumerOptions } from "./voice-consumer.js";
@@ -124,6 +125,7 @@ interface Session {
   voiceConsumer: VoiceConsumerService;
   providers: Map<string, ProviderInfo>;
   providerWaiters: ProviderWaiter[];
+  discovery: DiscoveryRetry;
   discoveryTimers: Map<string, ReturnType<typeof setTimeout>>;
   rejectJoin?: (error: Error) => void;
 }
@@ -486,6 +488,9 @@ export class ConsumerClient {
         voiceConsumer: null as unknown as VoiceConsumerService,
         providers: new Map(),
         providerWaiters: [],
+        discovery: new DiscoveryRetry(() => {
+          if (!pendingSession.closed) pendingSession.network.send(null, { v: 1, type: "consumer_hello" });
+        }),
         discoveryTimers: new Map(),
         rejectJoin: reject,
       };
@@ -717,8 +722,10 @@ export class ConsumerClient {
     const timeoutMs = this.options.providerWaitTimeoutMs ?? DEFAULT_PROVIDER_WAIT_TIMEOUT_MS;
     return new Promise((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout>;
+      const release = session.discovery.hold();
       const cleanup = () => {
         clearTimeout(timer);
+        release();
         signal?.removeEventListener("abort", onAbort);
         const index = session.providerWaiters.indexOf(waiter);
         if (index >= 0) session.providerWaiters.splice(index, 1);

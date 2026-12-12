@@ -2,6 +2,7 @@
 import { MistaiError, isAuthorizationError } from "./errors.js";
 import { base64ToBytesStrict, bytesToBase64Large } from "./base64.js";
 import { randomId } from "./id.js";
+import { DiscoveryRetry } from "./discovery-retry.js";
 import { Network, type MistNodeLike, type PeerAuthOptions } from "./node.js";
 import { helloServices, type OaiErrorMsg, type OaiResponseMsg, type ProtocolMessage } from "./protocol.js";
 import {
@@ -196,6 +197,7 @@ interface ClientSession {
   network: Network;
   providers: Map<string, OaiRoutingPeer>;
   waiters: Set<ProviderWaiter>;
+  discovery: DiscoveryRetry;
   discoveryTimers: Map<string, ReturnType<typeof setTimeout>>;
   closed: boolean;
   rejectJoin?: (error: Error) => void;
@@ -511,6 +513,7 @@ export class OaiTunnelClient {
     this.disconnect();
     const session: ClientSession = {
       roomId, network: null as unknown as Network, providers: new Map(), waiters: new Set(), discoveryTimers: new Map(), closed: false,
+      discovery: new DiscoveryRetry(() => { if (!session.closed) session.network.send(null, { v: 1, type: "consumer_hello" }); }),
     };
     const auth = this.options.peerAuth;
     const discover = (peer: string, retry = false) => {
@@ -587,7 +590,8 @@ export class OaiTunnelClient {
     const found = select();
     if (found !== undefined) return Promise.resolve(found);
     return new Promise((resolve, reject) => {
-      const cleanup = () => { clearTimeout(timer); session.waiters.delete(waiter); signal?.removeEventListener("abort", abort); };
+      const release = session.discovery.hold();
+      const cleanup = () => { clearTimeout(timer); release(); session.waiters.delete(waiter); signal?.removeEventListener("abort", abort); };
       const abort = () => waiter.reject(signal?.reason);
       const waiter: ProviderWaiter = {
         check: () => {
