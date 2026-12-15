@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { createSharedNodeScope, sharedNodeScopeId } from "../shared-node.js";
 import { FakeMistNode } from "./fake-node.js";
-import { Network, EVENT_RAW, DELIVERY_RELIABLE } from "../node.js";
+import { Network, EVENT_RAW, DELIVERY_RELIABLE, type MistNodeLike } from "../node.js";
+import { encode } from "../protocol.js";
 import { createDidIdentity } from "../identity/didKey.js";
 import { nodeIdForDid } from "../identity/mistl-sign.js";
 import { isDidHelloWire, PeerAuthSession } from "../identity/peer-auth.js";
@@ -286,6 +287,102 @@ describe("createSharedNodeScope", () => {
     strict.requireNodeId?.("did-derived-id");
     await factory("legacy-id").init();
     await expect(strict.init()).rejects.toThrow("DID-derived");
+  });
+
+  it("forwards the required id to a nested scope and rejects an incompatible inner identity", async () => {
+    const real = new FakeMistNode("legacy-id");
+    const inner = createSharedNodeScope(() => real);
+    const legacy = inner("legacy-id");
+    await legacy.init();
+    await legacy.joinRoom("legacy-room");
+    const outer = createSharedNodeScope(id => inner(id));
+    const identity = await createDidIdentity();
+    const network = new Network({ createNode: outer, peerAuth: { identity } });
+    try {
+      await expect(network.join("auth-room")).rejects.toThrow("DID-derived");
+      expect(sharedNodeScopeId(inner)).toBe("legacy-id");
+      expect(real.joinedRooms).toEqual(["legacy-room"]);
+      expect(real.sent).toHaveLength(0);
+      // The legacy handle is unaffected.
+      legacy.sendMessage("peer", new Uint8Array([1]), DELIVERY_RELIABLE, "legacy-room");
+      expect(real.sent).toHaveLength(1);
+    } finally { network.destroy(); legacy.leaveRoom(); }
+  });
+
+  it("checks the nested identity when the underlying node was created by a non-strict handle", async () => {
+    const real = new FakeMistNode("legacy-id");
+    const inner = createSharedNodeScope(() => real);
+    await inner("legacy-id").init();
+    const outer = createSharedNodeScope(id => inner(id));
+    const early = outer("did-id"), late = outer("did-id");
+    early.requireNodeId?.("did-id"); // before the underlying node exists
+    const relaxed = outer("did-id");
+    await relaxed.init(); // shares the legacy wire identity
+    expect(() => late.requireNodeId?.("did-id")).toThrow("DID-derived");
+    await expect(early.init()).rejects.toThrow("DID-derived");
+    await relaxed.joinRoom("room");
+    relaxed.sendMessage(null, new Uint8Array([1]), DELIVERY_RELIABLE, "room");
+    expect(real.sent.map(s => s.roomId)).toEqual(["room"]);
+    relaxed.leaveRoom();
+  });
+
+  it("succeeds through nested scopes when the ids match", async () => {
+    const identity = await createDidIdentity();
+    const id = await nodeIdForDid(identity.did);
+    const real = new FakeMistNode(id);
+    const inner = createSharedNodeScope(() => real);
+    const outer = createSharedNodeScope(nodeId => inner(nodeId));
+    const network = new Network({ createNode: outer, peerAuth: { identity } });
+    try {
+      await network.join("room");
+      expect(sharedNodeScopeId(inner)).toBe(id);
+      expect(sharedNodeScopeId(outer)).toBe(id);
+      expect(real.joinedRooms).toEqual(["room"]);
+    } finally { network.destroy(); }
+  });
+
+  it("works over a page-shared adapter: one real node, isolated rooms, leave after the last holder", async () => {
+    // Imitates mistseed's createSharedMistaiNode: ignores the requested id, keeps one
+    // page-wide node and reference-counts rooms across handles.
+    const real = new FakeMistNode("page-id");
+    const pageNode = createSharedNodeScope(() => real);
+    const adapter = vi.fn((_requested: string): MistNodeLike => {
+      const handle = pageNode("page-id");
+      let lastRoom: string | undefined;
+      return {
+        init: () => handle.init(),
+        onEvent: handler => handle.onEvent(handler),
+        joinRoom: room => { lastRoom = room; void handle.joinRoom(room); },
+        leaveRoom: room => handle.leaveRoom(room),
+        sendMessage: (to, payload, delivery, room = lastRoom) => handle.sendMessage(to, payload, delivery, room),
+      };
+    });
+    const scoped = createSharedNodeScope(adapter);
+    const received: string[] = [];
+    const open = (createNode: (id: string) => MistNodeLike, name: string) => new Network({
+      createNode, nodeId: "app-id", callbacks: { onMessage: () => { received.push(name); } },
+    });
+    const direct = open(adapter, "direct"), viaScope = open(scoped, "scope"), third = open(scoped, "third");
+    try {
+      await direct.join("a");
+      await viaScope.join("b");
+      await third.join("a");
+      expect(adapter).toHaveBeenCalledTimes(2); // the direct Network and the scope
+      expect(real.joinedRooms).toEqual(["a", "b"]);
+
+      real.emit(EVENT_RAW, "peer", encode({ v: 1, type: "consumer_hello" }), "b");
+      expect(received).toEqual(["scope"]);
+      received.length = 0;
+      real.emit(EVENT_RAW, "peer", encode({ v: 1, type: "consumer_hello" }), "a");
+      expect(received.sort()).toEqual(["direct", "third"]);
+
+      direct.destroy();
+      expect(real.leftRooms).toEqual([]);
+      third.destroy();
+      expect(real.leftRooms).toEqual(["a"]);
+      viaScope.destroy();
+      expect(real.leftRooms).toEqual(["a", "b"]);
+    } finally { direct.destroy(); viaScope.destroy(); third.destroy(); }
   });
 
   it("preserves room tags and sends only to the requested joined room", async () => {

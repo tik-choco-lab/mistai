@@ -412,10 +412,29 @@ into a transport that doesn't involve a mesh node at all.
 
 ## One node per page
 
-The mistlib wasm node assumes one node and one room per page. Running a consumer and a provider on
-the same page at the same time requires app-side room arbitration, **or**
-`createSharedNodeScope(createRealNode)`, which multiplexes any number of `Network`-owning stacks
-onto one real node without arbitration.
+The mistlib web wrapper allows one active node per page. That node can be in many rooms at once.
+Several network stacks on one page (a consumer, a provider, a tunnel client) must therefore share
+it. Let exactly one owner create the real node:
+
+| | mistai `createSharedNodeScope` | mistseed `createSharedMistaiNode` (optional package) |
+| --- | --- | --- |
+| Unit | One real node per scope. A process can hold several scopes, e.g. for tests or headless peers with separate identities | One real node per page, shared with mistseed's other features |
+| Who creates the node | The factory you pass in | mistseed, after `configureNode()` |
+| Node id | The first handle's id. A `peerAuth` join fails if it is not the DID-derived id | `currentNodeId()`, one per tab. The requested id is ignored |
+| Leaving a room | When the last handle in the scope leaves | When the last lease on the page is released, if mistseed joined the room |
+| Ending the node | mistai never ends it; the app owns it | `setNetworkEnabled(false)` leaves every room |
+
+- Without mistseed, create one scope per page and pass it to every stack.
+- If the page already uses `@tik-choco/mistseed/node`, pass `createSharedMistaiNode` from
+  `@tik-choco/mistseed/mistai` as `createNode`. Wrapping it in a scope,
+  `createSharedNodeScope(id => createSharedMistaiNode(id))`, also works. Do not also create a
+  `MistNode`.
+- Do not use `peerAuth` over mistseed's node (checked with 0.3.1). Its id is not derived from the
+  DID, and its handles do not implement `requireNodeId`, so the join succeeds but peers cannot
+  verify you. Use a mistai scope that creates the `MistNode`. A custom shared node should implement
+  `requireNodeId` and throw on a mismatch; scopes forward the check to it.
+
+mistai does not import or depend on mistseed.
 
 A shared scope hands out lightweight handles: events fan out to every handle (filtered by the
 rooms *that handle* joined), and room departure is reference-counted so one stack disconnecting

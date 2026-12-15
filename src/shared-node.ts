@@ -91,6 +91,9 @@ class SharedNodeHandle implements MistNodeLike {
     if (nodeId !== this.nodeId || (this.scope.realNodeId !== null && this.scope.realNodeId !== nodeId)) {
       throw new Error("shared MistNode identity differs from the required DID-derived node id");
     }
+    // Forward to an already existing underlying node (e.g. a nested scope or a
+    // page-shared adapter) so its own identity is checked too. Throws propagate.
+    this.scope.realNode?.requireNodeId?.(nodeId);
     this.strictId = true;
   }
 
@@ -98,6 +101,8 @@ class SharedNodeHandle implements MistNodeLike {
     const scope = this.scope;
     if (!scope.realNode) {
       const node = this.createRealNode(this.nodeId);
+      // Before publishing the node to the scope, so a rejection leaves the scope clean.
+      if (this.strictId) node.requireNodeId?.(this.nodeId);
       scope.realNode = node;
       scope.realNodeId = this.nodeId;
       node.onEvent((eventType, fromId, payload, roomId) => {
@@ -112,6 +117,9 @@ class SharedNodeHandle implements MistNodeLike {
       console.warn(
         `@tik-choco/mistai: shared MistNode already initialized as ${scope.realNodeId}; ignoring requested id ${this.nodeId}`,
       );
+    } else if (this.strictId) {
+      // Node created by a non-strict handle: still check its own identity.
+      scope.realNode?.requireNodeId?.(this.nodeId);
     }
     return scope.realNode;
   }
