@@ -429,10 +429,13 @@ it. Let exactly one owner create the real node:
   `@tik-choco/mistseed/mistai` as `createNode`. Wrapping it in a scope,
   `createSharedNodeScope(id => createSharedMistaiNode(id))`, also works. Do not also create a
   `MistNode`.
-- Do not use `peerAuth` over mistseed's node (checked with 0.3.1). Its id is not derived from the
-  DID, and its handles do not implement `requireNodeId`, so the join succeeds but peers cannot
-  verify you. Use a mistai scope that creates the `MistNode`. A custom shared node should implement
-  `requireNodeId` and throw on a mismatch; scopes forward the check to it.
+- To use `peerAuth` over mistseed's node, save the id from `nodeIdForDid(did)` in `sessionStorage`
+  under `<app>:node-id` (or your `nodeIdKey`) before mistseed first reads the node id. Otherwise the
+  join fails, because the page id does not match the DID. This needs a mistseed whose handles
+  implement `requireNodeId`. The npm release 0.3.1 does not: there the join succeeds but peers
+  cannot verify you, so use a mistai scope that creates the `MistNode`.
+- A custom shared node should also implement `requireNodeId` and throw on a mismatch. Scopes
+  forward the check to it.
 
 mistai does not import or depend on mistseed.
 
