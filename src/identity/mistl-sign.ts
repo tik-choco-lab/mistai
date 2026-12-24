@@ -6,9 +6,9 @@
 // removed and object keys sorted recursively; array order and `null` are
 // preserved and unknown fields are signed too.
 //
-// Why not ./stableStringify.ts: it sorts keys with `localeCompare`, which is
-// locale/ICU-dependent and differs from Rust's byte-wise `String` ordering
-// (serde_json's BTreeMap) — e.g. "B" vs "a", "_" vs letters. It also drops
+// Why not ./stableStringify.ts: it sorts keys by UTF-16 code unit, which
+// differs from Rust's byte-wise `String` ordering (serde_json's BTreeMap)
+// when supplementary-plane characters are involved. It also drops
 // `undefined` silently. mistl wires need byte-wise order, so this file has
 // its own serializer. String escaping and integer formatting of
 // `JSON.stringify` match serde_json (escapes only `"`, `\\` and U+0000-001F,

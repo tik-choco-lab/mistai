@@ -6,6 +6,9 @@
 // interoperate with. Do not "fix" anything here independently of that
 // original without noting the divergence.
 //
+// Divergence: did:keys whose public key is a small-order point or a
+// non-canonical encoding are rejected (see isWeakEd25519PublicKey).
+//
 // Unlike tc-storage's original, this file does NOT read/write localStorage
 // (loadStoredDidIdentity/ensureDidIdentity) — that's ./store.ts's job here,
 // keeping this module a pure crypto/encoding layer usable outside a browser.
@@ -164,7 +167,35 @@ function ed25519PublicKeyFromMultibase(publicKeyMultibase: string): Uint8Array {
   if (bytes.length !== 34 || bytes[0] !== ed25519PublicKeyMulticodec[0] || bytes[1] !== ed25519PublicKeyMulticodec[1]) {
     throw new Error("DID key is not an Ed25519 public key");
   }
-  return bytes.slice(2);
+  const publicKeyRaw = bytes.slice(2);
+  if (isWeakEd25519PublicKey(publicKeyRaw)) throw new Error("DID key is a weak Ed25519 public key");
+  return publicKeyRaw;
+}
+
+/** y coordinates (little-endian hex) of the eight points whose order divides 8. */
+const smallOrderY = new Set([
+  "01" + "00".repeat(31), // order 1
+  "ec" + "ff".repeat(30) + "7f", // order 2 (p - 1)
+  "00".repeat(32), // order 4
+  "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05", // order 8
+  "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a", // order 8
+]);
+
+/**
+ * True for small-order points, for which one signature can be valid for many
+ * payloads, and for non-canonical encodings (y >= p, or x = 0 with the sign
+ * bit set), which would give one key several DIDs. WebCrypto implementations
+ * differ on both, so the check happens while reading the DID. Key generation
+ * never produces either.
+ */
+function isWeakEd25519PublicKey(publicKeyRaw: Uint8Array): boolean {
+  const y = publicKeyRaw.slice();
+  y[31] &= 0x7f; // The top bit is the sign of x.
+  // p = 2^255 - 19 is ed ff .. ff 7f in little-endian.
+  if (y[31] === 0x7f && y[0] >= 0xed && y.subarray(1, 31).every((byte) => byte === 0xff)) return true;
+  // x = 0 only for y = 1 and y = p - 1, so ignoring the sign bit here also
+  // covers their non-canonical variants.
+  return smallOrderY.has(Array.from(y, (byte) => byte.toString(16).padStart(2, "0")).join(""));
 }
 
 function encodeBase58(bytes: Uint8Array): string {

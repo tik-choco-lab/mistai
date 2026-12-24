@@ -22,6 +22,15 @@ with the identity helpers.
   `verifyStringWithDid()`, and the did:key codec (`didKeyFromEd25519PublicKey`,
   `didKeyFromPublicKeyMultibase`, `ed25519PublicKeyFromDidKey`, `isEd25519DidKey`,
   `publicKeyMultibaseFromEd25519`). No localStorage access — that is `store`'s job.
+
+  A `did:key` whose public key is a small-order point or a non-canonical encoding is not accepted:
+  `isEd25519DidKey` and `verifyStringWithDid` return `false`, `ed25519PublicKeyFromDidKey` returns
+  `undefined`, and the `didKeyFrom*` helpers throw. Generated keys are never affected.
+- **stableStringify** — the deterministic JSON that is signed. Object keys are sorted by UTF-16
+  code unit, independent of the user's locale, and `undefined` fields are dropped. Up to 0.11.0 keys
+  were sorted with `localeCompare`. If your signed wires have field names that differ in case or
+  punctuation at the same position (`updatedAt` / `updated_at`, `avatarUrl` / `avatars`), the two
+  orders differ, and signatures made by one version do not verify in the other.
 - **delegation** — `DelegationV1`, `signDelegation(rootIdentity, leaf, { ttlMs?, now? })` (default
   TTL 60 days), `verifyDelegation(delegation, { now?, leaf? })`, `parseDelegation(raw)` (shape
   only, no signature check — for a pasted or manually transferred value),
