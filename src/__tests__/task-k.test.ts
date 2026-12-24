@@ -14,6 +14,7 @@ import { OaiTunnelClient } from '../tunnel.js';
 import { createOaiRequestChunks } from '../oai-chunks.js';
 import { resolveOaiEndpoint } from '../oai-endpoints.js';
 import { FakeMistNode, SlowInitFakeMistNode, flushMicrotasks } from './fake-node.js';
+import { SessionPeer } from './session-peer.js';
 
 const encoder = new TextEncoder(), decoder = new TextDecoder();
 const json = (value: unknown) => new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json' } });
@@ -201,18 +202,24 @@ describe('Task K public integration', () => {
       expect(message('anonymous-oai')).toMatchObject({ type: 'oai_error', code: 'forbidden' });
       expect(node.sentMessages().filter(s => s.msg?.type === 'provider_hello')).toHaveLength(0);
       expect(fetchFn).not.toHaveBeenCalled();
-      const hello = await createDidHello({ identity: holder, room: 'team', node: holderNode, now, re: true });
-      node.emit(EVENT_RAW, holderNode, JSON.stringify(hello), 'team');
-      node.emit(EVENT_RAW, holderNode, encodeCapabilityPresent(cap), 'team');
-      send(holderNode, { v: 1, type: 'consumer_hello' });
-      await vi.waitFor(() => expect(node.sentMessages().some(s => s.toId === holderNode && s.msg?.type === 'provider_hello')).toBe(true));
-      send(holderNode, chat('authorized'));
-      await vi.waitFor(() => expect(node.sentMessages().some(s => s.msg?.type === 'llm_response_done' && s.msg.id === 'authorized')).toBe(true));
-      for (const msg of createOaiRequestChunks('over-limit', encoder.encode('{"model":"video-model"}'), { method: 'POST', path: '/videos' })) send(holderNode, msg);
-      await vi.waitFor(() => expect(message('over-limit')).toMatchObject({ type: 'oai_error', code: 'usage_limit_exceeded' }));
+      const peer = await SessionPeer.create(holder, node, 'team');
+      const answer = (id: string) => peer.messages().filter(msg => msg.id === id).at(-1);
+      await peer.hello();
+      await Promise.all([peer.open('ai'), peer.open('capability')]);
+      await peer.send('capability', encodeCapabilityPresent(cap));
+      await peer.send('ai', { v: 1, type: 'consumer_hello' });
+      await vi.waitFor(() => expect(peer.messages().some(msg => msg.type === 'provider_hello')).toBe(true));
+      // Somebody else states the holder's node id.
+      send(holderNode, chat('forged'));
+      await peer.send('ai', chat('authorized'));
+      await vi.waitFor(() => expect(answer('authorized')).toMatchObject({ type: 'llm_response_done' }));
+      expect(answer('forged')).toBeUndefined();
+      expect(message('forged')).toBeUndefined();
+      for (const msg of createOaiRequestChunks('over-limit', encoder.encode('{"model":"video-model"}'), { method: 'POST', path: '/videos' })) await peer.send('ai', msg);
+      await vi.waitFor(() => expect(answer('over-limit')).toMatchObject({ type: 'oai_error', code: 'usage_limit_exceeded' }));
       manager.update({ ...options, authorizationPolicy: { ...options.authorizationPolicy, deny: [{ subject: holder.did }] } });
-      send(holderNode, chat('denied'));
-      await vi.waitFor(() => expect(message('denied')).toMatchObject({ type: 'llm_error', code: 'forbidden' }));
+      await peer.send('ai', chat('denied'));
+      await vi.waitFor(() => expect(answer('denied')).toMatchObject({ type: 'llm_error', code: 'forbidden' }));
       expect(fetchFn).toHaveBeenCalledOnce();
     } finally { manager.destroy(); }
   });

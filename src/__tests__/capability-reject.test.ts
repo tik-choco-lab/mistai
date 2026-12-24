@@ -177,7 +177,7 @@ describe("routeProviderRequest", () => {
 
     routeProviderRequest("peerA", msg, deps);
 
-    expect(handleMessage).toHaveBeenCalledWith("peerA", msg);
+    expect(handleMessage).toHaveBeenCalledWith("peerA", msg, "peerA");
   });
 
   it("rejects llm_request with a code-carrying llm_error when no providerService is configured", () => {
@@ -208,7 +208,7 @@ describe("routeProviderRequest", () => {
 
     routeProviderRequest("peerA", msg, deps);
 
-    expect(handleMessage).toHaveBeenCalledWith("peerA", msg);
+    expect(handleMessage).toHaveBeenCalledWith("peerA", msg, "peerA");
   });
 
   it("rejects tts_request with a code-carrying voice_error when no voiceProviderService is configured", () => {

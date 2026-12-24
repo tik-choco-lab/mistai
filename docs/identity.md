@@ -65,6 +65,15 @@ with the identity helpers.
   before settling either way. The room-id and MAC-key derivations are kept byte-compatible with the
   Rust implementation through cross-implementation test vectors.
 
+- **grant** — Grant v1 (`mist-grant`): a signed permission for one purpose, with an action, a
+  resource and an expiry. `issueGrant(identity, options)`, `encodeGrant(grant)` and
+  `verifyGrant(raw, { holder, verifier, use, act, res, trustedRoots, state? })`. Pass the bytes as
+  received, and as `holder` only a DID proven by a peer session or a signature.
+
+  A `DelegationV1` has no purpose, so do not accept one as proof for AI, storage or tunnel access.
+  Grants will replace it and `mistl-cap-v1`. How apps exchange grants is not specified yet: no part
+  of this package sends or accepts them on its own, and the format is still marked as a draft.
+
 ## Typical flow
 
 ```ts

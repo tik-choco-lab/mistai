@@ -11,6 +11,7 @@ import type { ChatMessage, LlmRequestMsg, ProtocolMessage, ToolCallOptions } fro
 import { MistaiError, remoteErrorScope } from "./errors.js";
 import { createVoiceInferenceLimiter, type VoiceInferenceLimiter } from "./voice-provider.js";
 import type { Network } from "./node.js";
+import { isAuthenticatedPeer, senderAccount, senderNode, type AuthenticatedPeer, type MessageSender } from "./session/peer.js";
 import type { CapabilityLimits, CapabilityCheckResult } from "./identity/capability.js";
 import type { OaiResolveContext } from "./tunnel.js";
 
@@ -30,7 +31,10 @@ export type ProviderLogStatus = "started" | "streaming" | "done" | "error";
 
 export interface ProviderLogEntry {
   id: string;
+  /** Node id the requester stated. Proven only when `did` is present. */
   fromId: string;
+  /** DID of the requester's peer session. */
+  did?: string;
   model?: string;
   status: ProviderLogStatus;
   startedAt: number;
@@ -45,15 +49,15 @@ export interface ProviderLogOptions {
   supportsTools?: boolean | (() => boolean);
   /** Share with voice services (and other chat services) for a provider-wide inference cap. */
   inferenceLimiter?: VoiceInferenceLimiter;
-  /** Request-time admission. Returns an optional output usage recorder. */
-  authorize?: (fromId: string) => ProviderUsageRecord | undefined | Promise<ProviderUsageRecord | undefined>;
+  /** Request-time admission. Decide on `sender`; `fromId` is what it states. Returns an optional output usage recorder. */
+  authorize?: (fromId: string, sender: MessageSender) => ProviderUsageRecord | undefined | Promise<ProviderUsageRecord | undefined>;
   onRequestLog?: (entry: ProviderLogEntry) => void;
   /** Max number of log entries retained; oldest are dropped first. Defaults to 50. */
   maxLogEntries?: number;
 }
 
 export interface ProviderAccessRule { subject: string; expiresAt?: number }
-/** AI policy follows mistl's deny, explicit verified allow, capability, open order. */
+/** AI policy follows mistl's deny, explicit authenticated allow, capability, open order. */
 export interface ProviderAuthorizationPolicy {
   mode?: "open" | "allowlist";
   allow?: readonly ProviderAccessRule[];
@@ -110,7 +114,10 @@ export class ProviderUsageMeter {
   }
 }
 
-/** Request and discovery checks use the transport's verified identity, never a claimed DID. */
+/**
+ * Admits senders by the peer session a message came in. A bare node id is only
+ * a claim: it can hit a deny rule or a limit but never an allow rule or a grant.
+ */
 export class ProviderAuthorizer {
   private readonly pending = new Map<string, Set<object>>();
   private closed = false;
@@ -120,11 +127,23 @@ export class ProviderAuthorizer {
   dropPeer(peer: string): void { this.pending.delete(peer); }
   destroy(): void { this.closed = true; this.pending.clear(); }
 
-  /** A verified peer is also matched by its DID's other node id, so switching
-   * between the 64-bit and k1 forms cannot shed a deny rule or a limit. */
-  private subjectMatcher(peer: string): (subject: string) => boolean {
-    const did = this.network.verifiedDid(peer), nodeIds = this.network.verifiedNodeIds(peer);
-    return subject => subject === peer || (did !== undefined && subject === did) || nodeIds.includes(subject);
+  /** An authenticated peer is also matched by its DID's other node id, so
+   * switching between the 64-bit and k1 forms cannot shed a deny rule or a limit. */
+  private subjectMatcher(sender: MessageSender): (subject: string) => boolean {
+    if (!isAuthenticatedPeer(sender)) return subject => subject === senderNode(sender);
+    return subject => subject === sender.node || subject === sender.did || sender.nodeIds.includes(subject);
+  }
+  private active(rules: readonly ProviderAccessRule[] | undefined, matches: (subject: string) => boolean): boolean {
+    return rules?.some(rule => matches(rule.subject) && (rule.expiresAt === undefined || rule.expiresAt > Date.now())) ?? false;
+  }
+  /** For denying only, the DID of a signed hello counts too: a peer without
+   * sessions cannot shed a DID rule, and naming somebody else gains nothing. */
+  private denied(policy: ProviderAuthorizationPolicy, sender: MessageSender): boolean {
+    const did = isAuthenticatedPeer(sender) ? undefined : this.network.helloDid(senderNode(sender));
+    return this.active(policy.deny, this.subjectMatcher(sender)) || (did !== undefined && this.active(policy.deny, subject => subject === did));
+  }
+  private authenticated(sender: MessageSender): AuthenticatedPeer | undefined {
+    return isAuthenticatedPeer(sender) && sender.room === this.network.currentRoomId ? sender : undefined;
   }
 
   get restrictedDiscovery(): boolean {
@@ -133,63 +152,61 @@ export class ProviderAuthorizer {
   }
   /** Cheap rejection of unauthorized chunk uploads, before allocating service buffers.
    * Full request-time signature and quota checks still happen at inference. */
-  mayBuffer(peer: string): boolean {
+  mayBuffer(sender: MessageSender): boolean {
     if (this.closed || this.network.currentRoomId === null) return false;
     const policy = this.policy();
     if (!policy) return true;
-    const did = this.network.verifiedDid(peer);
-    const matches = this.subjectMatcher(peer);
-    const active = (rule: ProviderAccessRule) => matches(rule.subject) &&
-      (rule.expiresAt === undefined || rule.expiresAt > Date.now());
-    if (policy.deny?.some(active)) return false;
-    if (policy.mode === undefined || policy.mode === "open" || (did && policy.allow?.some(active))) return true;
-    return this.network.presentedCapabilities(peer).some(cap => cap.svc === "ai" && cap.act.includes("infer") && cap.res === "*");
+    if (this.denied(policy, sender)) return false;
+    if (policy.mode === undefined || policy.mode === "open") return true;
+    const peer = this.authenticated(sender);
+    if (!peer) return false;
+    return this.active(policy.allow, this.subjectMatcher(peer)) ||
+      this.network.presentedCapabilities(peer).some(cap => cap.svc === "ai" && cap.act.includes("infer") && cap.res === "*");
   }
-  private async access(peer: string): Promise<{ policy: ProviderAuthorizationPolicy; did?: string; cap?: ValidCapability }> {
+  private async access(sender: MessageSender): Promise<{ policy: ProviderAuthorizationPolicy; peer?: AuthenticatedPeer; cap?: ValidCapability }> {
     if (this.closed || this.network.currentRoomId === null) throw forbidden();
     let policy = this.policy() ?? {};
-    const outstanding = this.pending.get(peer) ?? new Set<object>();
+    const node = senderNode(sender), peer = this.authenticated(sender);
+    const outstanding = this.pending.get(node) ?? new Set<object>();
     const attempt = {};
     outstanding.add(attempt);
-    this.pending.set(peer, outstanding);
-    const did = this.network.verifiedDid(peer);
-    const matches = this.subjectMatcher(peer);
-    const active = (rule: ProviderAccessRule) => matches(rule.subject) && (rule.expiresAt === undefined || rule.expiresAt > Date.now());
+    this.pending.set(node, outstanding);
+    const allowed = () => peer !== undefined && this.active(policy.allow, this.subjectMatcher(peer));
     try {
-      if (policy.deny?.some(active)) throw forbidden();
-      if (did && policy.allow?.some(active)) return { policy, did };
-      const cap = did ? await this.network.checkPeerCapability(peer, { svc: "ai", act: "infer", res: "*" }) : undefined;
-      if (this.closed || this.pending.get(peer) !== outstanding || this.network.currentRoomId === null ||
-          this.network.verifiedDid(peer) !== did) throw forbidden();
+      if (this.denied(policy, sender)) throw forbidden();
+      if (allowed()) return { policy, peer };
+      const cap = peer ? await this.network.checkPeerCapability(peer, { svc: "ai", act: "infer", res: "*" }) : undefined;
+      if (this.closed || this.pending.get(node) !== outstanding || this.network.currentRoomId === null) throw forbidden();
       // A host may have edited policy (or simply re-rendered with equivalent
       // options) while the signature check was pending. Use the latest rules.
       policy = this.policy() ?? {};
-      if (policy.deny?.some(active)) throw forbidden();
-      if (did && policy.allow?.some(active)) return { policy, did };
-      if (cap?.ok) return { policy, did, cap };
+      if (this.denied(policy, sender)) throw forbidden();
+      if (allowed()) return { policy, peer };
+      if (cap?.ok) return { policy, peer, cap };
       if (policy.mode !== undefined && policy.mode !== "open") throw forbidden();
-      return { policy, did };
+      return { policy, peer };
     } finally {
       outstanding.delete(attempt);
-      if (outstanding.size === 0 && this.pending.get(peer) === outstanding) this.pending.delete(peer);
+      if (outstanding.size === 0 && this.pending.get(node) === outstanding) this.pending.delete(node);
     }
   }
-  async canDiscover(peer: string): Promise<boolean> {
-    try { await this.access(peer); return true; } catch { return false; }
+  /** For a message pass its sender; to announce to a node, Network.sessionPeer(). */
+  async canDiscover(sender: MessageSender): Promise<boolean> {
+    try { await this.access(sender); return true; } catch { return false; }
   }
-  async authorize(peer: string, outputMetered = true): Promise<ProviderUsageRecord> {
-    const { policy, did, cap } = await this.access(peer);
-    if (this.closed || this.network.currentRoomId === null || this.network.verifiedDid(peer) !== did ||
-        (cap && (cap.cap.exp <= Date.now() || !this.network.presentedCapabilities(peer).some(c => c.id === cap.cap.id && c.fromId === cap.cap.fromId)))) throw forbidden();
-    const matches = this.subjectMatcher(peer);
+  async authorize(sender: MessageSender, outputMetered = true): Promise<ProviderUsageRecord> {
+    const { policy, peer, cap } = await this.access(sender);
+    if (this.closed || this.network.currentRoomId === null ||
+        (cap && (cap.cap.exp <= Date.now() || !peer || !this.network.presentedCapabilities(peer).some(c => c.id === cap.cap.id && c.fromId === cap.cap.fromId)))) throw forbidden();
+    const matches = this.subjectMatcher(sender);
     const limits = policy.overrides?.find(rule => matches(rule.subject))?.limits ?? policy.limits;
-    return this.usage.reserve([{ id: `node:${this.network.verifiedNodeIds(peer)[0] ?? peer}`, limits },
+    return this.usage.reserve([{ id: senderAccount(sender), limits },
       ...(cap ? [{ id: `cap:${cap.cap.id}`, limits: cap.limits }] : [])], Date.now(), outputMetered);
   }
   /** System One has no generated-text accounting contract; retain its existing
    * fail-closed admission under output quotas. The tunnel meters other families. */
   async authorizeOai(context: OaiResolveContext): Promise<ProviderUsageRecord> {
-    return this.authorize(context.fromId, context.policy.family !== "systemone");
+    return this.authorize(context.sender ?? context.fromId, context.policy.family !== "systemone");
   }
 }
 
@@ -257,13 +274,18 @@ export class ProviderService {
     return typeof configured === "function" ? configured() : configured === true;
   }
 
-  /** Handles a raw incoming protocol message. No-ops for anything but llm_request. */
-  async handleMessage(fromId: string, msg: ProtocolMessage): Promise<void> {
+  /**
+   * Handles a raw incoming protocol message. No-ops for anything but llm_request.
+   * Pass the `sender` from NetworkCallbacks.onMessage; without it the request
+   * counts as unauthenticated.
+   */
+  async handleMessage(fromId: string, msg: ProtocolMessage, sender: MessageSender = fromId): Promise<void> {
     if (msg.type !== "llm_request") return;
 
     const entry: ProviderLogEntry = {
       id: msg.id,
       fromId,
+      ...(isAuthenticatedPeer(sender) ? { did: sender.did } : {}),
       model: msg.model,
       status: "started",
       startedAt: Date.now(),
@@ -286,10 +308,10 @@ export class ProviderService {
         return;
       }
       if (requestTooLarge(msg)) throw MistaiError.fromRemote("The request is too large for this provider.", ERROR_CODE_REQUEST_TOO_LARGE);
-      release = this.inferenceLimiter.tryAcquire(fromId);
+      release = this.inferenceLimiter.tryAcquire(senderAccount(sender));
       if (!release) throw MistaiError.fromRemote("Too many concurrent inference requests.", ERROR_CODE_REQUEST_REJECTED);
       if (this.options.authorize) {
-        const admission = this.options.authorize(fromId);
+        const admission = this.options.authorize(fromId, sender);
         recordUsage = typeof admission === "function" || admission === undefined ? admission : await admission;
       }
       const onDelta = (delta: string) => {

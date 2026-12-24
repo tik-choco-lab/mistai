@@ -103,14 +103,14 @@ describe("voice completion usage", () => {
     await service.handleMessage("peer", { ...stt, seq: 1 });
     await service.handleMessage("peer", { ...stt, data: "!" });
     await service.handleMessage("peer", { ...stt, last: false });
-    const first = limiter.tryAcquire("peer")!, second = limiter.tryAcquire("peer")!;
+    const first = limiter.tryAcquire("unverified:peer")!, second = limiter.tryAcquire("unverified:peer")!;
     await service.handleMessage("peer", tts);
     await service.handleMessage("peer", { ...stt, seq: 1 });
     expect(authorize).not.toHaveBeenCalled();
     first(); second();
     await service.handleMessage("peer", tts);
     await service.handleMessage("peer", stt);
-    expect(authorize.mock.calls).toEqual([["peer", "tts"], ["peer", "stt"]]);
+    expect(authorize.mock.calls).toEqual([["peer", "tts", "peer"], ["peer", "stt", "peer"]]);
     expect(record.mock.calls).toEqual([[0], [2]]);
     expect(transcribe).toHaveBeenCalledOnce();
     await service.handleMessage("peer", { ...stt, id: "over-limit" });
@@ -128,7 +128,7 @@ describe("voice completion usage", () => {
     await service.handleMessage("peer", tts);
     expect(upstream).not.toHaveBeenCalled();
     expect(send.mock.calls.at(-1)?.[1]).toMatchObject({ type: "voice_error", code: "forbidden" });
-    const first = limiter.tryAcquire("peer"), second = limiter.tryAcquire("peer");
+    const first = limiter.tryAcquire("unverified:peer"), second = limiter.tryAcquire("unverified:peer");
     expect(first).toBeTypeOf("function"); expect(second).toBeTypeOf("function");
     first?.(); second?.();
   });

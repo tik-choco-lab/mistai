@@ -22,6 +22,7 @@ import { DiscoveryRetry } from "./discovery-retry.js";
 import { MistaiError, remoteErrorScope, type MistaiErrorCode } from "./errors.js";
 import { ConsumerService, type ConsumerRequestOptions } from "./consumer.js";
 import { VoiceConsumerService, type TtsRequestParams, type SttOptions, type SttResult, type VoiceConsumerOptions } from "./voice-consumer.js";
+import { isAuthenticatedPeer } from "./session/peer.js";
 import { helloServices, mergeModelInfo, requestUsesTools, TOOLS_SERVICE, type ChatMessage, type ModelInfo } from "./protocol.js";
 
 export type { SttOptions, SttResult } from "./voice-consumer.js";
@@ -43,6 +44,8 @@ interface ProviderInfo {
   modelInfo?: Record<string, ModelInfo>;
   voices?: string[];
   services: readonly string[];
+  /** Announced in the provider's own peer session. */
+  authenticated?: boolean;
 }
 
 /** Result of matching a request to a provider: which one, and which model (if any) to send. */
@@ -506,6 +509,16 @@ export class ConsumerClient {
           }, 250));
         }
       };
+      // An announcement made in the name of a peer that uses sessions may be
+      // somebody else's; ask the peer itself.
+      const secured = (peer: string) => {
+        if (pendingSession.closed) return;
+        if (network.usesSessions(peer) && pendingSession.providers.get(peer)?.authenticated === false) {
+          pendingSession.providers.delete(peer);
+          this.emitTableStatus(pendingSession);
+        }
+        discover(peer);
+      };
       const auth = this.options.peerAuth;
 
       const network = new Network({
@@ -515,7 +528,7 @@ export class ConsumerClient {
         peerAuth: auth && {
           ...auth,
           onVerifiedChange: change => {
-            if (change.did && change.room === roomId) discover(change.node);
+            if (change.did && change.room === roomId) secured(change.node);
             auth.onVerifiedChange?.(change);
           },
           onCapabilitySent: (peer, cap) => {
@@ -525,7 +538,7 @@ export class ConsumerClient {
           },
         },
         callbacks: {
-          onMessage: (fromId, msg) => {
+          onMessage: (fromId, msg, sender) => {
             if (pendingSession.closed) return;
             if (msg.type === "provider_hello") {
               pendingSession.consumer.handleMessage(msg, fromId);
@@ -538,7 +551,7 @@ export class ConsumerClient {
                 if (pendingSession.providers.delete(fromId)) this.emitTableStatus(pendingSession);
                 return;
               }
-              pendingSession.providers.set(fromId, { models: msg.models, modelInfo: msg.modelInfo, voices: msg.voices, services });
+              pendingSession.providers.set(fromId, { models: msg.models, modelInfo: msg.modelInfo, voices: msg.voices, services, authenticated: isAuthenticatedPeer(sender) });
               // Providers answer consumer_hello; acknowledge only once per connection.
               if (firstHello) network.send(fromId, { v: 1, type: "consumer_hello" });
               this.resolveProviderWaiters(pendingSession);
@@ -550,6 +563,12 @@ export class ConsumerClient {
               return;
             }
             pendingSession.consumer.handleMessage(msg, fromId);
+          },
+          onPeerSecured: secured,
+          onSendFailed: (peerId) => {
+            const err = new MistaiError("PROVIDER_DISCONNECTED", PROVIDER_DISCONNECTED_MESSAGE);
+            pendingSession.voiceConsumer.rejectByProvider(peerId, err);
+            pendingSession.consumer.rejectByProvider(peerId, err);
           },
           // Re-announce to each newly connected peer: an initial broadcast can
           // be lost before the data channel opens, and providers answer

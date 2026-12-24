@@ -13,7 +13,7 @@
 // its own serializer. String escaping and integer formatting of
 // `JSON.stringify` match serde_json (escapes only `"`, `\\` and U+0000-001F,
 // `\b\f\n\r\t` short forms, lowercase `\u00xx`, non-ASCII emitted raw).
-import { ed25519PublicKeyFromDidKey, signStringWithDidIdentity, verifyStringWithDid, isEd25519DidKey, type DidIdentity } from "./didKey.js";
+import { ed25519PublicKeyFromDidKey, signBytesWithDidIdentity, verifyStringWithDid, isEd25519DidKey, type DidIdentity } from "./didKey.js";
 
 /** External signer (HSM, extension, worker...) for an Ed25519 did:key. */
 export interface PeerIdentitySigner {
@@ -27,7 +27,7 @@ export type MistlSigningIdentity = DidIdentity | PeerIdentitySigner;
 const encoder = new TextEncoder();
 
 /** Byte-wise UTF-8 comparison (== Rust `str` Ord). */
-function compareUtf8(left: string, right: string): number {
+export function compareUtf8(left: string, right: string): number {
   const a = encoder.encode(left);
   const b = encoder.encode(right);
   const n = Math.min(a.length, b.length);
@@ -143,14 +143,17 @@ function isPeerIdentitySigner(identity: MistlSigningIdentity): identity is PeerI
   return typeof (identity as PeerIdentitySigner).sign === "function";
 }
 
+/** Raw 64-byte Ed25519 signature by a stored or an external key. */
+export async function signMistlBytes(identity: MistlSigningIdentity, payload: Uint8Array): Promise<Uint8Array> {
+  if (!isPeerIdentitySigner(identity)) return signBytesWithDidIdentity(identity, payload);
+  const signature = await identity.sign(payload);
+  if (signature.length !== 64) throw new Error("PeerIdentitySigner must return a 64-byte Ed25519 signature");
+  return signature;
+}
+
 /** Signs a canonical payload string; returns unpadded base64url. */
 export async function signMistlPayload(identity: MistlSigningIdentity, payload: string): Promise<string> {
-  if (isPeerIdentitySigner(identity)) {
-    const signature = await identity.sign(encoder.encode(payload));
-    if (signature.length !== 64) throw new Error("PeerIdentitySigner must return a 64-byte Ed25519 signature");
-    return bytesToBase64UrlUnpadded(signature);
-  }
-  return signStringWithDidIdentity(identity, payload);
+  return bytesToBase64UrlUnpadded(await signMistlBytes(identity, encoder.encode(payload)));
 }
 
 /** Returns `fields` plus `signature` over its canonical payload. */

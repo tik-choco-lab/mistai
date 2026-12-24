@@ -23,6 +23,7 @@ import {
 } from "./oai-stream.js";
 import { createVoiceInferenceLimiter, type VoiceInferenceLimiter } from "./voice-provider.js";
 import type { ProviderUsageRecord } from "./provider.js";
+import { isAuthenticatedPeer, senderAccount, type MessageSender } from "./session/peer.js";
 import { parseSse } from "./sse.js";
 import { sendChatWithCompat } from "./provider-compat.js";
 
@@ -196,6 +197,8 @@ interface ClientSession {
   roomId: string;
   network: Network;
   providers: Map<string, OaiRoutingPeer>;
+  /** Providers that announced themselves in their own peer session. */
+  authenticated: Set<string>;
   waiters: Set<ProviderWaiter>;
   discovery: DiscoveryRetry;
   discoveryTimers: Map<string, ReturnType<typeof setTimeout>>;
@@ -512,7 +515,7 @@ export class OaiTunnelClient {
     if (this.joining?.roomId === roomId) return this.joining.promise;
     this.disconnect();
     const session: ClientSession = {
-      roomId, network: null as unknown as Network, providers: new Map(), waiters: new Set(), discoveryTimers: new Map(), closed: false,
+      roomId, network: null as unknown as Network, providers: new Map(), authenticated: new Set(), waiters: new Set(), discoveryTimers: new Map(), closed: false,
       discovery: new DiscoveryRetry(() => { if (!session.closed) session.network.send(null, { v: 1, type: "consumer_hello" }); }),
     };
     const auth = this.options.peerAuth;
@@ -528,12 +531,19 @@ export class OaiTunnelClient {
         }, 250));
       }
     };
+    // An announcement made in the name of a peer that uses sessions may be
+    // somebody else's; ask the peer itself.
+    const secured = (peer: string) => {
+      if (session.closed) return;
+      if (session.network.usesSessions(peer) && !session.authenticated.has(peer)) session.providers.delete(peer);
+      discover(peer);
+    };
     const network = new Network({
       createNode: this.options.createNode, nodeId: this.options.nodeId, nodeIdStorageKey: this.options.nodeIdStorageKey,
       peerAuth: auth && {
         ...auth,
         onVerifiedChange: change => {
-          if (change.did && change.room === roomId) discover(change.node);
+          if (change.did && change.room === roomId) secured(change.node);
           auth.onVerifiedChange?.(change);
         },
         onCapabilitySent: (peer, cap) => {
@@ -542,9 +552,10 @@ export class OaiTunnelClient {
         },
       },
       callbacks: {
-        onMessage: (fromId, msg) => {
+        onMessage: (fromId, msg, sender) => {
           if (session.closed) return;
           if (msg.type === "provider_hello") {
+            session.authenticated[isAuthenticatedPeer(sender) ? "add" : "delete"](fromId);
             session.providers.set(fromId, { nodeId: fromId, services: helloServices(msg), models: msg.models, modelInfo: msg.modelInfo });
             // Coalesce a batch of hellos before selecting (e.g. a modern
             // multipart peer and a legacy peer both answer a broadcast).
@@ -553,12 +564,18 @@ export class OaiTunnelClient {
             this.handleTunnelMessage(session, fromId, msg);
           }
         },
+        onPeerSecured: secured,
+        onSendFailed: peer => {
+          for (const entry of [...this.pending.values()])
+            if (entry.session === session && entry.providerId === peer) entry.reject(disconnected());
+        },
         onPeerConnected: peer => network.send(peer, { v: 1, type: "consumer_hello" }),
         onPeerDisconnected: peer => {
           const timer = session.discoveryTimers.get(peer);
           if (timer !== undefined) clearTimeout(timer);
           session.discoveryTimers.delete(peer);
           session.providers.delete(peer);
+          session.authenticated.delete(peer);
           for (const entry of [...this.pending.values()])
             if (entry.session === session && entry.providerId === peer) entry.reject(disconnected());
         },
@@ -715,7 +732,10 @@ export interface OaiUpstream {
   artifactOrigins?: readonly string[];
 }
 export interface OaiResolveContext {
+  /** Node id the requester states; decide access on `sender`. */
   fromId: string;
+  /** Who sent the request. Absent only when a host builds a context itself. */
+  sender?: MessageSender;
   policy: OaiEndpointPolicy;
   model?: string;
   contentType: string;
@@ -908,6 +928,8 @@ export class OaiTunnelProvider {
   private readonly assembler = new OaiChunkAssembler();
   private readonly bindings = new OaiJobBindingStore<OaiUpstream>();
   private readonly active = new Map<string, { peer: string; controller: AbortController }>();
+  /** Accounts of authenticated requesters by node id, to drop their chunks on disconnect. */
+  private readonly accounts = new Map<string, string>();
   // Retain a small recent-completion window for reliable delivery duplicates;
   // active requests are tracked separately for their full endpoint deadline.
   private readonly completed = new Map<string, number>();
@@ -920,10 +942,16 @@ export class OaiTunnelProvider {
     this.inferenceLimiter = options.inferenceLimiter ?? createVoiceInferenceLimiter();
   }
 
-  handleMessage(fromId: string, msg: ProtocolMessage): boolean {
+  /**
+   * Pass the `sender` from NetworkCallbacks.onMessage; without it the request
+   * counts as unauthenticated. Chunks, limits and jobs belong to the sender, so
+   * someone who only names a peer cannot touch that peer's.
+   */
+  handleMessage(fromId: string, msg: ProtocolMessage, sender: MessageSender = fromId): boolean {
     if (msg.type !== "oai_request") return false;
     if (this.disposed) return true;
-    const key = JSON.stringify([fromId, msg.id]);
+    const account = senderAccount(sender);
+    const key = JSON.stringify([account, msg.id]);
     if (this.active.has(key)) return true;
     const now = performance.now();
     for (const [finished, time] of this.completed) {
@@ -932,13 +960,17 @@ export class OaiTunnelProvider {
     }
     if (this.completed.has(key)) return true;
     try {
-      const assembled = this.assembler.push(fromId, msg);
+      if (isAuthenticatedPeer(sender)) {
+        this.accounts.set(fromId, account);
+        if (this.accounts.size > 1024) this.accounts.delete(this.accounts.keys().next().value!);
+      }
+      const assembled = this.assembler.push(account, msg);
       if (assembled?.type === "oai_request") {
-        const release = this.inferenceLimiter.tryAcquire(fromId);
+        const release = this.inferenceLimiter.tryAcquire(account);
         if (!release) throw new OaiProviderError("request_rejected", "Too many concurrent OAI requests.");
         const controller = new AbortController();
         this.active.set(key, { peer: fromId, controller });
-        void this.dispatch(fromId, msg.id, assembled.metadata, assembled.body, controller)
+        void this.dispatch(fromId, sender, msg.id, assembled.metadata, assembled.body, controller)
           .catch(error => {
             if (this.active.get(key)?.controller !== controller) return;
             this.send(fromId, { v: 1, type: "oai_error", id: msg.id, ...wireError(error) });
@@ -951,14 +983,17 @@ export class OaiTunnelProvider {
           });
       }
     } catch (error) {
-      this.assembler.drop(fromId, msg.id, "oai_request");
+      this.assembler.drop(account, msg.id, "oai_request");
       this.send(fromId, { v: 1, type: "oai_error", id: msg.id, ...wireError(error) });
     }
     return true;
   }
 
   dropPeer(peerId: string): void {
-    this.assembler.dropPeer(peerId);
+    this.assembler.dropPeer(senderAccount(peerId));
+    const account = this.accounts.get(peerId);
+    if (account !== undefined) this.assembler.dropPeer(account);
+    this.accounts.delete(peerId);
     for (const [key, entry] of this.active) if (entry.peer === peerId) {
       this.active.delete(key);
       this.rememberCompleted(key);
@@ -971,6 +1006,7 @@ export class OaiTunnelProvider {
   destroy(): void {
     this.disposed = true;
     this.assembler.clear();
+    this.accounts.clear();
     this.completed.clear();
     for (const entry of this.active.values()) entry.controller.abort();
     this.active.clear();
@@ -990,9 +1026,10 @@ export class OaiTunnelProvider {
     }
   }
 
-  private async dispatch(peer: string, id: string, meta: OaiRequestMetadata,
+  private async dispatch(peer: string, sender: MessageSender, id: string, meta: OaiRequestMetadata,
     body: Uint8Array, controller: AbortController): Promise<void> {
     const { signal } = controller;
+    const account = senderAccount(sender);
     const resolved = resolveOaiEndpoint(meta.method, meta.path);
     const sendReply = (reply: OaiBinaryResponse) => this.sendBuffered(peer, id, reply, signal);
     if (!resolved.allowed) {
@@ -1012,7 +1049,7 @@ export class OaiTunnelProvider {
     const parsed = policy.method === "POST" && !multipart ? JSON.parse(strictDecoder.decode(body)) : undefined;
     const model = modelResult.model;
     const streaming = isOaiStreamRequest({ ...meta, body });
-    const context: OaiResolveContext = { fromId: peer, policy, model, contentType: meta.contentType, streaming };
+    const context: OaiResolveContext = { fromId: peer, sender, policy, model, contentType: meta.contentType, streaming };
     const admission = this.options.authorize ? await this.options.authorize(context) : undefined;
     const recordUsage = typeof admission === "function" ? admission : undefined;
     let outputChars = 0;
@@ -1024,7 +1061,7 @@ export class OaiTunnelProvider {
         if (policy.jobOperation === "list") {
           const replies: { upstream: OaiUpstream; status: number; body: Uint8Array }[] = [];
           let retained = 0;
-          for (const target of this.bindings.upstreamsForList(policy.jobFamily, peer)) {
+          for (const target of this.bindings.upstreamsForList(policy.jobFamily, account)) {
             let buffered: OaiBinaryResponse;
             try {
               const reply = await this.forward(target, policy, meta, undefined, signal);
@@ -1038,10 +1075,10 @@ export class OaiTunnelProvider {
             if (retained > MAX_OAI_BYTES) { sendReply(tooLarge()); return; }
             replies.push({ upstream: target, ...buffered });
           }
-          sendReply(jsonReply(200, this.bindings.mergeLists(policy.jobFamily, peer, replies)));
+          sendReply(jsonReply(200, this.bindings.mergeLists(policy.jobFamily, account, replies)));
           return;
         }
-        const binding = this.bindings.lookup(policy.jobFamily, policy.jobId!, peer);
+        const binding = this.bindings.lookup(policy.jobFamily, policy.jobId!, account);
         if (!binding.ok) { sendReply(notFound()); return; }
         upstream = binding.value;
       } else {
@@ -1120,10 +1157,10 @@ export class OaiTunnelProvider {
       if (policy.jobFamily) {
         if (policy.createsJob) {
           const createdId = extractOaiJobId(policy.jobFamily, result);
-          if (createdId && !this.bindings.bind(policy.jobFamily, createdId, peer, upstream))
+          if (createdId && !this.bindings.bind(policy.jobFamily, createdId, account, upstream))
             throw new OaiProviderError("request_rejected", "Job could not be bound to the requesting peer");
         } else if (policy.jobId)
-          this.bindings.forgetAfterResponse(policy.jobFamily, policy.jobId, peer, meta.method, result.status);
+          this.bindings.forgetAfterResponse(policy.jobFamily, policy.jobId, account, meta.method, result.status);
         if (policy.jobFamily === "3d" && policy.jobOperation !== "content" && result.status >= 200 && result.status < 300) {
           try { result = { ...result, body: encodeJson(relativizeOai3dJobUrls(JSON.parse(strictDecoder.decode(result.body)))) }; }
           catch { /* Preserve a non-JSON upstream response. */ }

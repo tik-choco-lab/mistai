@@ -111,6 +111,11 @@ export function publicDidIdentity(identity: DidIdentity): PublicDidIdentity {
 }
 
 export async function signStringWithDidIdentity(identity: DidIdentity, payload: string): Promise<string> {
+  return toBase64Url(bytesToBase64(await signBytesWithDidIdentity(identity, encoder.encode(payload))));
+}
+
+/** Raw 64-byte Ed25519 signature over `payload`. */
+export async function signBytesWithDidIdentity(identity: DidIdentity, payload: Uint8Array): Promise<Uint8Array> {
   const privateKey = await globalThis.crypto.subtle.importKey(
     "pkcs8",
     toArrayBuffer(base64ToBytes(identity.privateKeyPkcs8)),
@@ -118,20 +123,18 @@ export async function signStringWithDidIdentity(identity: DidIdentity, payload: 
     false,
     ["sign"],
   );
-  const signature = new Uint8Array(await globalThis.crypto.subtle.sign(ed25519Algorithm, privateKey, encoder.encode(payload)));
-  return toBase64Url(bytesToBase64(signature));
+  return new Uint8Array(await globalThis.crypto.subtle.sign(ed25519Algorithm, privateKey, toArrayBuffer(payload)));
 }
 
 export async function verifyStringWithDid(did: string, payload: string, signature: string): Promise<boolean> {
+  return verifyBytesWithDid(did, encoder.encode(payload), base64ToBytes(fromBase64Url(signature)));
+}
+
+export async function verifyBytesWithDid(did: string, payload: Uint8Array, signature: Uint8Array): Promise<boolean> {
   const publicKeyRaw = ed25519PublicKeyFromDidKey(did);
   if (!publicKeyRaw) return false;
   const publicKey = await globalThis.crypto.subtle.importKey("raw", toArrayBuffer(publicKeyRaw), ed25519Algorithm, false, ["verify"]);
-  return globalThis.crypto.subtle.verify(
-    ed25519Algorithm,
-    publicKey,
-    toArrayBuffer(base64ToBytes(fromBase64Url(signature))),
-    encoder.encode(payload),
-  );
+  return globalThis.crypto.subtle.verify(ed25519Algorithm, publicKey, toArrayBuffer(signature), toArrayBuffer(payload));
 }
 
 export function publicKeyMultibaseFromEd25519(publicKeyRaw: Uint8Array): string {

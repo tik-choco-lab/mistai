@@ -356,7 +356,8 @@ the 64-bit one; anything else must equal the 64-bit value. `nodeIdMatchesDid()`
 implements this check. mistai still uses the 64-bit form for its own ID.
 
 `mistl-did-hello-v1` contains `t`, `room`, `node`, `fromId`, `ts` (Unix ms),
-`nonce`, optional boolean `re` (default false) and `signature` (unpadded
+`nonce`, optional boolean `re` (default false), optional string array `ses` (the
+purposes for which the sender accepts peer sessions) and `signature` (unpadded
 base64url Ed25519). Hello size is limited to 2048 bytes, timestamp skew to
 120 s and nonce to 1–64 UTF-8 bytes. Verification binds the DID to the actual
 transport sender and room, validates the signature and checks replay state.
@@ -369,6 +370,40 @@ receive a direct reply (`re:true`), never reply to a reply. Fresh hellos are
 broadcast every 30 s. Verified DID state expires after 120 s and is removed
 on disconnect/room leave; reply spacing is at least 10 s per peer/room.
 Registry limits are 1024 peers total, 256 per room, nonce cache 4096.
+
+The transport states the sender of every message but does not prove it, and a
+hello can be repeated by others. A verified hello therefore only helps to find
+peers and to show them; it never decides access.
+
+### Peer sessions
+
+Messages that need a known sender travel in an encrypted session between two
+peers. The handshake is `Noise_XX_25519_ChaChaPoly_SHA256`. Its prologue covers
+the room, the purpose and both node IDs, and each side signs the handshake hash
+with its DID key, so the DID belongs to that one channel. The wire format is
+the peer session v1 format shared with mistl; mistai runs its test vectors
+(`src/__tests__/vectors/auth-session-v1.json`).
+
+- Frames are binary and start with the bytes `00 6d 73 01`, so they cannot be
+  mistaken for JSON messages. Peers without sessions ignore them.
+- mistai uses the purposes `ai` (all AI messages of this document) and
+  `capability` (`mistl-cap-present-v1` and `mistl-cap-deliver-v1`).
+- With `peerAuth`, mistai opens a session to every peer whose hello lists the
+  purpose in `ses`. Until then, and for peers without sessions, AI messages use
+  the plain transport and their sender counts as unauthenticated.
+- Once a session with a node ID has been established, plain AI messages that
+  state this node ID are dropped until the page is reloaded, also after the
+  peer leaves the room. If no session can be made any more, sending fails; it
+  does not fall back to plain messages.
+- A session is renewed after 30 minutes and ends after 60. A peer that lost its
+  state, for example by a reload, answers with a reset and a new session follows.
+- One page has one node, so all mistai stacks on it share their sessions.
+
+Access rules, capabilities and per-peer limits must use only the DID of the
+session or a signature on the message itself. With an allowlist, a peer without
+a session is refused. A provider open to everybody still answers anonymous peers.
+
+### Capabilities
 
 Signed grants use `mistl-cap-v1`. Required fields: `t`, `id` (32 lowercase
 hex), issuer `fromId`, holder `aud`, `svc` (`ai` / `escrow`), actions `act`
@@ -383,11 +418,12 @@ revocation and requested action/resource. JS numeric fields must be safe integer
 
 | Message | Purpose |
 |---|---|
-| `mistl-cap-present-v1` (`cap`) | Holder presents grant to a verified recipient |
-| `mistl-cap-deliver-v1` (`cap`) | Verified issuer delivers grant to holder |
-| `mistl-cap-revoke-v1` (`fromId`, `ids`, `ts`, `signature`) | Signed revocation, verified issuer/trust required |
+| `mistl-cap-present-v1` (`cap`) | Holder presents grant to a recipient; only in a `capability` session |
+| `mistl-cap-deliver-v1` (`cap`) | Issuer delivers grant to holder; only in a `capability` session |
+| `mistl-cap-revoke-v1` (`fromId`, `ids`, `ts`, `signature`) | Signed revocation; also accepted on the plain transport because the signature proves the issuer |
 
-Present/deliver wrappers are unsigned; the contained grant is signed. Held
+Present/deliver wrappers are unsigned, so they count only for the DID of the
+session they arrive in; the contained grant is signed. Held
 grants are re-presented every 60 s, spaced about 1.1 s apart; issued revokes
 are resent every 5 min. There is no registration ACK. After authorization,
 discovery may need a fresh `consumer_hello`; retry discovery, not inference.

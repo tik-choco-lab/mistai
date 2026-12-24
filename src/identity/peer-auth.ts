@@ -42,6 +42,8 @@ export interface DidHello {
   ts: number;
   nonce: string;
   re: boolean;
+  /** Purposes the sender runs peer sessions for. */
+  ses?: unknown;
   signature: string;
   /** Unknown fields are allowed and covered by the signature. */
   [extra: string]: unknown;
@@ -57,6 +59,8 @@ export interface CreateDidHelloOptions {
   now?: number;
   /** Defaults to 128-bit random as 32 lowercase hex. */
   nonce?: string;
+  /** Purposes the sender runs peer sessions for. Receivers then drop its plain text for them. */
+  ses?: readonly string[];
 }
 
 export async function createDidHello(options: CreateDidHelloOptions): Promise<DidHello> {
@@ -75,6 +79,7 @@ export async function createDidHello(options: CreateDidHelloOptions): Promise<Di
     ts,
     nonce,
     re: options.re,
+    ...(options.ses ? { ses: [...options.ses] } : {}),
   })) as DidHello;
   if (utf8Length(mistlCanonicalJson(hello)) > DID_HELLO_MAX_BYTES) throw new Error("hello exceeds 2048 bytes");
   return hello;
@@ -267,6 +272,10 @@ export interface PeerAuthSessionOptions {
   transport: PeerAuthTransport;
   /** Whether this session owns outgoing hello traffic for the room. */
   canSendHello?(room: string): boolean;
+  /** Peer session purposes to announce as `ses`. */
+  sessions?: readonly string[];
+  /** Every accepted hello, before the reply and onVerifiedChange. */
+  onHello?(room: string, node: string, hello: DidHello): void;
   timers?: PeerAuthTimers;
   onVerifiedChange?(change: VerifiedPeerChange): void;
   /** Called on rejected hellos (diagnostics only). */
@@ -403,6 +412,7 @@ export class PeerAuthSession {
       return true;
     }
     this.nonceCache.checkAndInsert(fromNode, result.hello.nonce);
+    try { this.options.onHello?.(room, fromNode, result.hello); } catch (error) { this.options.onError?.(error); }
     if (!result.re) {
       const last = this.lastReplyAt.get(key);
       if ((last === undefined || now - last >= PEER_AUTH_REPLY_MIN_INTERVAL_MS) &&
@@ -449,7 +459,7 @@ export class PeerAuthSession {
   private async broadcastHello(room: string): Promise<void> {
     try {
       if (this.options.canSendHello?.(room) === false) return;
-      const hello = await createDidHello({ identity: this.options.identity, room, node: this.options.node, re: false, now: this.timers.now() });
+      const hello = await createDidHello({ identity: this.options.identity, room, node: this.options.node, re: false, now: this.timers.now(), ses: this.options.sessions });
       if (!this.disposed && this.rooms.has(room)) await this.options.transport.broadcast(room, encodeDidHello(hello));
     } catch (error) {
       this.options.onError?.(error);
@@ -459,7 +469,7 @@ export class PeerAuthSession {
   private async sendHello(room: string, node: string, re: boolean): Promise<void> {
     try {
       if (this.options.canSendHello?.(room) === false) return;
-      const hello = await createDidHello({ identity: this.options.identity, room, node: this.options.node, re, now: this.timers.now() });
+      const hello = await createDidHello({ identity: this.options.identity, room, node: this.options.node, re, now: this.timers.now(), ses: this.options.sessions });
       if (!this.disposed && this.rooms.has(room)) await this.options.transport.sendDirect(room, node, encodeDidHello(hello));
     } catch (error) {
       this.options.onError?.(error);

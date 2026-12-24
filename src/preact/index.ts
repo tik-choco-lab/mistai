@@ -33,6 +33,7 @@ export { Switch } from './Switch.js';
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { ConsumerClient, type ConsumerStatus } from "../client.js";
 import { Network, type MistNodeLike, type PeerAuthOptions } from "../node.js";
+import { senderAccount, type MessageSender } from "../session/peer.js";
 import { ProviderService, rejectLlmRequest, ProviderAuthorizer, ProviderUsageMeter, type ProviderAuthorizationPolicy, type LlmCallFn, type ProviderLogEntry, type SendFn } from "../provider.js";
 import { VoiceProviderService, rejectVoiceRequest, createVoiceInferenceLimiter, MAX_ADVERTISED_VOICES, type VoiceInferenceLimiter, type SynthesizeFn, type TranscribeFn } from "../voice-provider.js";
 import { TOOLS_SERVICE, type ModelInfo, type ProtocolMessage, type ProviderHelloMsg } from "../protocol.js";
@@ -216,12 +217,13 @@ export interface ProviderRequestRouterDeps {
  *
  * Exported (not just used internally by useNetworkProvider) so a non-preact
  * host driving the wire protocol directly (e.g. tc-note) gets the same
- * capability-mismatch behavior for free.
+ * capability-mismatch behavior for free. Pass the `sender` from
+ * NetworkCallbacks.onMessage; without it the request is unauthenticated.
  */
-export function routeProviderRequest(fromId: string, msg: ProtocolMessage, deps: ProviderRequestRouterDeps): void {
+export function routeProviderRequest(fromId: string, msg: ProtocolMessage, deps: ProviderRequestRouterDeps, sender: MessageSender = fromId): void {
   if (msg.type === "llm_request") {
     if (deps.providerService) {
-      void deps.providerService.handleMessage(fromId, msg);
+      void deps.providerService.handleMessage(fromId, msg, sender);
     } else {
       rejectLlmRequest(deps.send, fromId, msg.id);
     }
@@ -229,7 +231,7 @@ export function routeProviderRequest(fromId: string, msg: ProtocolMessage, deps:
   }
   if (msg.type === "tts_request" || msg.type === "stt_request") {
     if (deps.voiceProviderService) {
-      void deps.voiceProviderService.handleMessage(fromId, msg);
+      void deps.voiceProviderService.handleMessage(fromId, msg, sender);
       return;
     }
     if (msg.type === "tts_request" || msg.seq === 0) {
@@ -299,7 +301,8 @@ export function useNetworkProvider(options: UseNetworkProviderOptions): UseNetwo
 
   function announce(network: Network, auth: ProviderAuthorizer, peers: Iterable<string>, peer?: string) {
     if (!auth.restrictedDiscovery) { network.send(peer ?? null, helloMessage()); return; }
-    for (const id of peer === undefined ? peers : [peer]) void auth.canDiscover(id).then(allowed => {
+    // The hello goes out in the peer's session, so judge the DID at its other end.
+    for (const id of peer === undefined ? peers : [peer]) void auth.canDiscover(network.sessionPeer(id) ?? id).then(allowed => {
       if (allowed && networkRef.current === network) network.send(id, helloMessage());
     });
   }
@@ -338,13 +341,13 @@ export function useNetworkProvider(options: UseNetworkProviderOptions): UseNetwo
 
     // Track acknowledgements synchronously: multiple hellos can arrive before
     // Preact renders the updated peer state. This set belongs to this session.
-    const consumers = new Set<string>();
+    const consumers = new Map<string, Set<string>>();
     const connected = new Set<string>();
     const sendToNetwork: SendFn = (toId, msg) => network.send(toId, msg);
     const inferenceLimiter = optionsRef.current.inferenceLimiter ?? createVoiceInferenceLimiter();
 
     const peerAuth = optionsRef.current.peerAuth;
-    const discoverAuthenticated = (peer: string) => {
+    const discoverPeer = (peer: string) => {
       if (cancelled) return;
       connected.add(peer);
       announce(network, authorizer, connected, peer);
@@ -355,10 +358,11 @@ export function useNetworkProvider(options: UseNetworkProviderOptions): UseNetwo
       nodeId: optionsRef.current.nodeId,
       peerAuth: peerAuth && {
         ...peerAuth,
-        onVerifiedChange: change => { if (change.did) discoverAuthenticated(change.node); optionsRef.current.peerAuth?.onVerifiedChange?.(change); },
-        onCapabilityPresented: (peer, cap) => { discoverAuthenticated(peer); optionsRef.current.peerAuth?.onCapabilityPresented?.(peer, cap); },
+        onVerifiedChange: change => { if (change.did) discoverPeer(change.node); optionsRef.current.peerAuth?.onVerifiedChange?.(change); },
+        onCapabilityPresented: (peer, cap) => { discoverPeer(peer); optionsRef.current.peerAuth?.onCapabilityPresented?.(peer, cap); },
       },
       callbacks: {
+        onPeerSecured: discoverPeer,
         onPeerConnected: (peerId) => {
           connected.add(peerId);
           setPeers((current) =>
@@ -377,8 +381,8 @@ export function useNetworkProvider(options: UseNetworkProviderOptions): UseNetwo
           voiceProviderServiceRef.current?.dropPeer(peerId);
           tunnelProviderRef.current?.dropPeer(peerId);
         },
-        onMessage: (fromId, msg) => {
-          if ((msg.type === "oai_request" || msg.type === "stt_request") && !authorizer.mayBuffer(fromId)) {
+        onMessage: (fromId, msg, sender) => {
+          if ((msg.type === "oai_request" || msg.type === "stt_request") && !authorizer.mayBuffer(sender)) {
             if (msg.seq === 0) sendToNetwork(fromId, { v: 1, type: msg.type === "oai_request" ? "oai_error" : "voice_error", id: msg.id, message: "Access denied", code: "forbidden" });
             return;
           }
@@ -388,7 +392,7 @@ export function useNetworkProvider(options: UseNetworkProviderOptions): UseNetwo
           // provider that only sets resolveOaiUpstream never has to touch
           // routeProviderRequest at all.
           if (msg.type === "oai_request") {
-            if (optionsRef.current.resolveOaiUpstream) tunnelProvider.handleMessage(fromId, msg);
+            if (optionsRef.current.resolveOaiUpstream) tunnelProvider.handleMessage(fromId, msg, sender);
             else if (msg.seq === 0) sendToNetwork(fromId, { v: 1, type: "oai_error", id: msg.id, message: "this provider does not support oai", code: "unsupported_service" });
             return;
           }
@@ -396,8 +400,12 @@ export function useNetworkProvider(options: UseNetworkProviderOptions): UseNetwo
             const mark = () => {
               if (cancelled) return;
               connected.add(fromId);
-              const firstHello = !consumers.has(fromId);
-              consumers.add(fromId);
+              // Once per account: what a peer asks in its session needs an answer there.
+              const account = senderAccount(sender);
+              const asked = consumers.get(fromId) ?? new Set();
+              consumers.set(fromId, asked);
+              const firstHello = !asked.has(account);
+              asked.add(account);
               setPeers((current) => {
                 const existing = current.find((peer) => peer.nodeId === fromId);
                 if (existing) {
@@ -407,7 +415,7 @@ export function useNetworkProvider(options: UseNetworkProviderOptions): UseNetwo
               });
               if (firstHello) network.send(fromId, helloMessage());
             };
-            if (authorizer.restrictedDiscovery) void authorizer.canDiscover(fromId).then(allowed => { if (allowed) mark(); }); else mark();
+            if (authorizer.restrictedDiscovery) void authorizer.canDiscover(sender).then(allowed => { if (allowed) mark(); }); else mark();
             return;
           }
           const voiceAvailable = msg.type === "tts_request" ? optionsRef.current.synthesize : optionsRef.current.transcribe;
@@ -415,7 +423,7 @@ export function useNetworkProvider(options: UseNetworkProviderOptions): UseNetwo
             providerService: optionsRef.current.callLlm ? providerService : null,
             voiceProviderService: voiceAvailable ? voiceProviderService : null,
             send: sendToNetwork,
-          });
+          }, sender);
         },
       },
     });
@@ -431,7 +439,7 @@ export function useNetworkProvider(options: UseNetworkProviderOptions): UseNetwo
               : fn(messages, model, onDelta, reasoningEffort, toolOptions);
           },
           { onRequestLog: pushLog, maxLogEntries: cap, inferenceLimiter, supportsTools: () => deriveHelloServices(optionsRef.current).includes(TOOLS_SERVICE),
-            authorize: from => optionsRef.current.authorizationPolicy || optionsRef.current.peerAuth ? authorizer.authorize(from) : undefined },
+            authorize: (_from, sender) => optionsRef.current.authorizationPolicy || optionsRef.current.peerAuth ? authorizer.authorize(sender) : undefined },
         );
 
     const voiceProviderService = new VoiceProviderService(
@@ -447,7 +455,7 @@ export function useNetworkProvider(options: UseNetworkProviderOptions): UseNetwo
             return extra === undefined ? fn(audio, mime, model, fileName) : fn(audio, mime, model, fileName, extra);
           },
           { onRequestLog: pushLog, inferenceLimiter,
-            authorize: from => optionsRef.current.authorizationPolicy || optionsRef.current.peerAuth ? authorizer.authorize(from) : undefined },
+            authorize: (_from, _service, sender) => optionsRef.current.authorizationPolicy || optionsRef.current.peerAuth ? authorizer.authorize(sender) : undefined },
         );
 
     const tunnelProvider = new OaiTunnelProvider(sendToNetwork, (path, body, context) => optionsRef.current.resolveOaiUpstream?.(path, body, context) ?? null, {

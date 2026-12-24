@@ -2,6 +2,7 @@ import { resolveModelExact, resolveVoice, providerKind, roomIdFromBaseUrl, provi
 import { Network } from './node.js';
 import { streamChatCompletion, synthesizeVoiceUpstream, transcribeVoiceUpstream } from './openai.js';
 import { defaultVoiceListFetcher } from './voice-list.js';
+import { isAuthenticatedPeer, senderAccount, type MessageSender } from './session/peer.js';
 import { ProviderService, rejectLlmRequest, ProviderAuthorizer, ProviderUsageMeter, type ProviderAuthorizationPolicy, type ProviderLogEntry } from './provider.js';
 import { VoiceProviderService, rejectVoiceRequest, createVoiceInferenceLimiter, MAX_ADVERTISED_VOICES } from './voice-provider.js';
 import { OaiTunnelProvider, type OaiUpstreamResolver } from './tunnel.js';
@@ -117,7 +118,8 @@ export class RoomProviderService {
     if (s.closed) return;
     if (!s.auth.restrictedDiscovery) { s.network.send(peer ?? null, this.hello(id, s)); return; }
     for (const node of peer === undefined ? s.state.peers.map(p => p.nodeId) : [peer]) {
-      void s.auth.canDiscover(node).then(allowed => { if (allowed && !s.closed && s.state.peers.some(p => p.nodeId === node)) s.network.send(node, this.hello(id, s)); });
+      // The hello goes out in the peer's session, so judge the DID at its other end.
+      void s.auth.canDiscover(s.network.sessionPeer(node) ?? node).then(allowed => { if (allowed && !s.closed && s.state.peers.some(p => p.nodeId === node)) s.network.send(node, this.hello(id, s)); });
     }
   }
   private stop(s: Session) {
@@ -163,37 +165,42 @@ export class RoomProviderService {
   private start(id: string, roomId: string): Session {
     const log = (entry: ProviderLogEntry) => { if (s.closed) return; s.state.logs = [entry, ...s.state.logs.filter(e => e.id !== entry.id || e.fromId !== entry.fromId)].slice(0, this.options.maxLogEntries ?? 50); this.notify(); };
     const peerAuth = this.consumers.peerAuth;
-    const discoverAuthenticated = (node: string) => {
+    /** Accounts that got an answer to consumer_hello, by node id. */
+    const greeted = new Map<string, Set<string>>();
+    const discoverPeer = (node: string) => {
       if (s.closed) return;
       if (!s.state.peers.some(p => p.nodeId === node)) s.state.peers.push({ nodeId: node, connectedAt: Date.now(), isConsumer: false });
       this.announce(id, s, node); this.notify();
     };
     const network = new Network({ createNode: this.consumers.nodeScope, nodeIdStorageKey: this.consumers.nodeIdStorageKey, nodeId: this.consumers.nodeId, peerAuth: peerAuth && {
       ...peerAuth,
-      onVerifiedChange: change => { if (change.did) discoverAuthenticated(change.node); peerAuth.onVerifiedChange?.(change); },
-      onCapabilityPresented: (node, cap) => { discoverAuthenticated(node); peerAuth.onCapabilityPresented?.(node, cap); },
+      onVerifiedChange: change => { if (change.did) discoverPeer(change.node); peerAuth.onVerifiedChange?.(change); },
+      onCapabilityPresented: (node, cap) => { discoverPeer(node); peerAuth.onCapabilityPresented?.(node, cap); },
     }, callbacks: {
+      onPeerSecured: discoverPeer,
       onPeerConnected: nodeId => { if (!s.state.peers.some(p => p.nodeId === nodeId)) s.state.peers.push({ nodeId, connectedAt: Date.now(), isConsumer: false }); this.announce(id, s, nodeId); this.notify(); },
-      onPeerDisconnected: nodeId => { s.state.peers = s.state.peers.filter(p => p.nodeId !== nodeId); s.state.consumerCount = s.state.peers.filter(p => p.isConsumer).length; s.auth.dropPeer(nodeId); s.voice.dropPeer(nodeId); s.tunnel.dropPeer(nodeId); this.notify(); },
-      onMessage: (from, msg) => {
-        if ((msg.type === 'oai_request' || msg.type === 'stt_request') && !s.auth.mayBuffer(from)) {
+      onPeerDisconnected: nodeId => { greeted.delete(nodeId); s.state.peers = s.state.peers.filter(p => p.nodeId !== nodeId); s.state.consumerCount = s.state.peers.filter(p => p.isConsumer).length; s.auth.dropPeer(nodeId); s.voice.dropPeer(nodeId); s.tunnel.dropPeer(nodeId); this.notify(); },
+      onMessage: (from, msg, sender) => {
+        if ((msg.type === 'oai_request' || msg.type === 'stt_request') && !s.auth.mayBuffer(sender)) {
           if (msg.seq === 0) send(from, { v: 1, type: msg.type === 'oai_request' ? 'oai_error' : 'voice_error', id: msg.id, message: 'Access denied', code: 'forbidden' });
           return;
         }
-        if (s.tunnel.handleMessage(from, msg)) return;
+        if (s.tunnel.handleMessage(from, msg, sender)) return;
         if (msg.type === 'consumer_hello') {
           const mark = () => {
             if (s.closed) return;
             const peer = s.state.peers.find(p => p.nodeId === from);
-            const firstHello = !peer?.isConsumer;
+            // Once per account: what a peer asks in its session needs an answer there.
+            const asked = greeted.get(from) ?? new Set(); greeted.set(from, asked);
+            const firstHello = !asked.has(senderAccount(sender)); asked.add(senderAccount(sender));
             if (peer) peer.isConsumer = true; else s.state.peers.push({ nodeId: from, connectedAt: Date.now(), isConsumer: true });
             s.state.consumerCount = s.state.peers.filter(p => p.isConsumer).length; if (firstHello) network.send(from, this.hello(id, s)); this.notify();
           };
-          if (s.auth.restrictedDiscovery) void s.auth.canDiscover(from).then(allowed => { if (allowed) mark(); }); else mark();
-        } else if (msg.type === 'llm_request') { if (this.hello(id, s).services?.includes('chat')) void chat.handleMessage(from, msg); else rejectLlmRequest(send, from, msg.id); }
+          if (s.auth.restrictedDiscovery) void s.auth.canDiscover(sender).then(allowed => { if (allowed) mark(); }); else mark();
+        } else if (msg.type === 'llm_request') { if (this.hello(id, s).services?.includes('chat')) void chat.handleMessage(from, msg, sender); else rejectLlmRequest(send, from, msg.id); }
         else if (msg.type === 'tts_request' || msg.type === 'stt_request') {
           const kind = msg.type === 'tts_request' ? 'tts' : 'stt';
-          if (this.voiceTarget(kind)) void s.voice.handleMessage(from, msg);
+          if (this.voiceTarget(kind)) void s.voice.handleMessage(from, msg, sender);
           else if (msg.type === 'tts_request' || msg.seq === 0) rejectVoiceRequest(send, from, msg.id, kind);
         }
       },
@@ -204,7 +211,7 @@ export class RoomProviderService {
       const target = inboundTarget(this.options.config, this.shared(id), model);
       if (!target) throw new Error('No usable HTTP model configured.');
       return streamChatCompletion({ ...target, reasoningEffort: reasoningEffort ?? this.options.reasoningEffort }, messages, onDelta, undefined, toolOptions);
-    }, { onRequestLog: log, supportsTools: () => this.options.roomProvide[id]?.supportsTools === true, inferenceLimiter: this.inferenceLimiter, authorize: from => peerAuth || this.options.authorizationPolicy ? auth.authorize(from) : undefined });
+    }, { onRequestLog: log, supportsTools: () => this.options.roomProvide[id]?.supportsTools === true, inferenceLimiter: this.inferenceLimiter, authorize: (_from, sender) => peerAuth || this.options.authorizationPolicy ? auth.authorize(sender) : undefined });
     const voice = new VoiceProviderService(send, async (text, _model, voice, _lang, options) => {
       const target = this.voiceTarget('tts'); if (!target) throw new Error('No HTTP TTS model configured.');
       const speed = options?.speed ?? (isTtsSpeed(target.speed) ? target.speed : undefined);
@@ -213,7 +220,7 @@ export class RoomProviderService {
       const target = this.voiceTarget('stt'); if (!target) throw new Error('No HTTP STT model configured.');
       return transcribeVoiceUpstream(target, audio, mime, fileName, extra);
     }, { onRequestLog: log, inferenceLimiter: this.inferenceLimiter,
-      authorize: from => peerAuth || this.options.authorizationPolicy ? auth.authorize(from) : undefined });
+      authorize: (_from, _service, sender) => peerAuth || this.options.authorizationPolicy ? auth.authorize(sender) : undefined });
     const tunnel = new OaiTunnelProvider(send, (path, body, context) => roomOaiUpstream(this.options.config, this.shared(id))(path, body, context), {
       inferenceLimiter: this.inferenceLimiter,
       authorize: context => peerAuth || this.options.authorizationPolicy ? auth.authorizeOai(context) : undefined,

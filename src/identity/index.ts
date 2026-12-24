@@ -25,3 +25,5 @@ export {
 } from "./mistl-sign.js";
 export * from "./peer-auth.js";
 export * from "./capability.js";
+// Grant v1 (mist-grant), the successor of DelegationV1 and mistl-cap-v1
+export * from "./grant.js";

@@ -19,6 +19,7 @@ import type { ProtocolMessage, SttRequestMsg, TtsRequestMsg } from "./protocol.j
 import type { ProviderLogEntry, ProviderUsageRecord } from "./provider.js";
 import { base64ToBytesStrict, bytesToBase64 } from "./base64.js";
 import { MistaiError } from "./errors.js";
+import { isAuthenticatedPeer, senderAccount, type MessageSender } from "./session/peer.js";
 
 export type SendFn = (toId: string, msg: ProtocolMessage) => void;
 export type SynthesizeFn = (
@@ -282,9 +283,10 @@ export function rejectVoiceRequest(send: SendFn, fromId: string, requestId: stri
 
 export interface VoiceProviderOptions {
   onRequestLog?: (entry: ProviderLogEntry) => void;
-  /** Admission after validation and limiter acquisition. Returns an optional
+  /** Admission after validation and limiter acquisition. Decide on `sender`;
+   * `fromId` is what it states. Returns an optional
    * completion recorder (TTS: zero characters; STT: generated text). */
-  authorize?: (fromId: string, service: VoiceServiceKind) => void | ProviderUsageRecord | Promise<void | ProviderUsageRecord>;
+  authorize?: (fromId: string, service: VoiceServiceKind, sender: MessageSender) => void | ProviderUsageRecord | Promise<void | ProviderUsageRecord>;
   /** Optional additional encoded-size cap, in addition to the 25 MiB raw cap. */
   maxAudioBase64Chars?: number;
   /** Max concurrently buffered STT uploads. Defaults to {@link MAX_CONCURRENT_STT_STREAMS}. */
@@ -297,6 +299,7 @@ export interface VoiceProviderOptions {
 
 interface IncomingStt {
   fromId: string;
+  account: string;
   parts: Uint8Array<ArrayBuffer>[];
   size: number;
   encodedSize: number;
@@ -334,11 +337,11 @@ export class VoiceProviderService {
   }
 
   /** Handles a raw incoming protocol message. No-ops for anything but tts_request / stt_request. */
-  async handleMessage(fromId: string, msg: ProtocolMessage): Promise<void> {
+  async handleMessage(fromId: string, msg: ProtocolMessage, sender: MessageSender = fromId): Promise<void> {
     if (msg.type === "tts_request") {
-      await this.handleTts(fromId, msg);
+      await this.handleTts(fromId, msg, sender);
     } else if (msg.type === "stt_request") {
-      await this.handleStt(fromId, msg);
+      await this.handleStt(fromId, msg, sender);
     }
   }
 
@@ -371,13 +374,13 @@ export class VoiceProviderService {
     this.send(fromId, { v: 1, type: "voice_error", id, message, ...(code !== undefined ? { code } : {}) });
   }
 
-  private authorize(fromId: string, id: string, service: VoiceServiceKind): { record?: ProviderUsageRecord } | undefined | Promise<{ record?: ProviderUsageRecord } | undefined> {
+  private authorize(fromId: string, id: string, service: VoiceServiceKind, sender: MessageSender): { record?: ProviderUsageRecord } | undefined | Promise<{ record?: ProviderUsageRecord } | undefined> {
     const denied = (err: unknown) => {
       this.voiceError(fromId, id, err instanceof MistaiError ? err.message : "Access denied", err instanceof MistaiError ? err.remoteCode ?? "forbidden" : "forbidden");
       return undefined;
     };
     try {
-      const admission = this.options.authorize?.(fromId, service);
+      const admission = this.options.authorize?.(fromId, service, sender);
       if (typeof admission === "function") return { record: admission };
       if (admission === undefined) return {};
       return Promise.resolve(admission).then(record => ({ record: typeof record === "function" ? record : undefined }), denied);
@@ -386,7 +389,9 @@ export class VoiceProviderService {
     }
   }
 
-  private async handleTts(fromId: string, msg: TtsRequestMsg): Promise<void> {
+  private async handleTts(fromId: string, msg: TtsRequestMsg, sender: MessageSender): Promise<void> {
+    const account = senderAccount(sender);
+    const requester = { fromId, ...(isAuthenticatedPeer(sender) ? { did: sender.did } : {}) };
     if (!isTtsTextWithinLimit(msg.text, MAX_TTS_TEXT_CHARS_DEVELOP)) {
       this.voiceError(fromId, msg.id, "TTS text is too long.", "request_too_large");
       return;
@@ -395,7 +400,7 @@ export class VoiceProviderService {
       this.voiceError(fromId, msg.id, "Invalid or oversized TTS extra fields.", "request_rejected");
       return;
     }
-    const release = this.inferenceLimiter.tryAcquire(fromId);
+    const release = this.inferenceLimiter.tryAcquire(account);
     if (!release) {
       this.voiceError(fromId, msg.id, "Too many concurrent inference requests.");
       return;
@@ -405,12 +410,12 @@ export class VoiceProviderService {
     let recordUsage: ProviderUsageRecord | undefined;
     try {
       if (this.options.authorize) {
-        const pending = this.authorize(fromId, msg.id, "tts");
+        const pending = this.authorize(fromId, msg.id, "tts", sender);
         const admission = pending instanceof Promise ? await pending : pending;
         if (!admission) return;
         recordUsage = admission.record;
       }
-      this.log({ id: msg.id, fromId, model, status: "started", startedAt, charCount: [...msg.text].length });
+      this.log({ id: msg.id, ...requester, model, status: "started", startedAt, charCount: [...msg.text].length });
       const { blob, mime } = await this.synthesize(msg.text, msg.model, msg.voice, msg.lang, {
         ...(isTtsSpeed(msg.speed) ? { speed: msg.speed } : {}),
         ...(isTtsResponseFormat(msg.response_format) ? { responseFormat: msg.response_format } : {}),
@@ -431,28 +436,31 @@ export class VoiceProviderService {
           mime,
         });
       }
-      this.log({ id: msg.id, fromId, model, status: "done", startedAt, charCount: blob.size });
+      this.log({ id: msg.id, ...requester, model, status: "done", startedAt, charCount: blob.size });
     } catch (err) {
       // The injected synthesize() throws this specific error when the host
       // (e.g. useNetworkProvider) was constructed without a TTS endpoint —
       // surface it as a capability mismatch, not a generic upstream failure.
       if (err instanceof MistaiError && err.code === "ENDPOINT_NOT_CONFIGURED") {
         rejectVoiceRequest(this.send, fromId, msg.id, "tts");
-        this.log({ id: msg.id, fromId, model, status: "error", startedAt, charCount: 0, detail: ERROR_CODE_UNSUPPORTED_SERVICE });
+        this.log({ id: msg.id, ...requester, model, status: "error", startedAt, charCount: 0, detail: ERROR_CODE_UNSUPPORTED_SERVICE });
         return;
       }
       const message = err instanceof Error ? err.message : String(err);
       this.voiceError(fromId, msg.id, message, err instanceof MistaiError ? err.remoteCode : undefined);
-      this.log({ id: msg.id, fromId, model, status: "error", startedAt, charCount: 0, detail: message });
+      this.log({ id: msg.id, ...requester, model, status: "error", startedAt, charCount: 0, detail: message });
     } finally {
       try { recordUsage?.(0); } catch { /* Host recorder failure. */ } finally { release(); }
     }
   }
 
-  private async handleStt(fromId: string, msg: SttRequestMsg): Promise<void> {
+  private async handleStt(fromId: string, msg: SttRequestMsg, sender: MessageSender): Promise<void> {
     const now = Date.now();
     this.sweepStt(now);
-    const key = JSON.stringify([fromId, msg.id]);
+    // Uploads of the peer and of anyone naming it stay apart.
+    const account = senderAccount(sender);
+    const requester = { fromId, ...(isAuthenticatedPeer(sender) ? { did: sender.did } : {}) };
+    const key = JSON.stringify([account, msg.id]);
     if (msg.extra !== undefined && (msg.seq !== 0 || !isValidSttExtra(msg.extra))) {
       this.removeStt(key);
       this.voiceError(fromId, msg.id, "Invalid or oversized STT extra fields.", "request_rejected");
@@ -466,12 +474,12 @@ export class VoiceProviderService {
     }
     if (!entry) {
       let peerCount = 0;
-      for (const buffered of this.incomingStt.values()) if (buffered.fromId === fromId) peerCount++;
+      for (const buffered of this.incomingStt.values()) if (buffered.account === account) peerCount++;
       if (this.incomingStt.size >= this.maxConcurrentSttStreams || peerCount >= MAX_STT_STREAMS_PER_PEER) {
         this.voiceError(fromId, msg.id, "Too many concurrent STT uploads.");
         return;
       }
-      entry = { fromId, parts: [], size: 0, encodedSize: 0, nextSeq: 0, lastUpdate: now, mime: msg.mime, model: msg.model, fileName: msg.fileName, extra: msg.extra };
+      entry = { fromId, account, parts: [], size: 0, encodedSize: 0, nextSeq: 0, lastUpdate: now, mime: msg.mime, model: msg.model, fileName: msg.fileName, extra: msg.extra };
       this.incomingStt.set(key, entry);
     }
     entry.encodedSize += msg.data.length;
@@ -506,7 +514,7 @@ export class VoiceProviderService {
     if (!msg.last) return;
 
     this.removeStt(key);
-    const release = this.inferenceLimiter.tryAcquire(fromId);
+    const release = this.inferenceLimiter.tryAcquire(account);
     if (!release) {
       this.voiceError(fromId, msg.id, "Too many concurrent inference requests.");
       return;
@@ -517,12 +525,12 @@ export class VoiceProviderService {
     let outputChars = 0;
     try {
       if (this.options.authorize) {
-        const pending = this.authorize(fromId, msg.id, "stt");
+        const pending = this.authorize(fromId, msg.id, "stt", sender);
         const admission = pending instanceof Promise ? await pending : pending;
         if (!admission) return;
         recordUsage = admission.record;
       }
-      this.log({ id: msg.id, fromId, model, status: "started", startedAt, charCount: 0 });
+      this.log({ id: msg.id, ...requester, model, status: "started", startedAt, charCount: 0 });
       const audio = new Blob(entry.parts, { type: entry.mime });
       if (recordUsage) outputChars = Number.MAX_SAFE_INTEGER;
       const output = entry.extra === undefined
@@ -541,18 +549,18 @@ export class VoiceProviderService {
         } catch { /* Keep unknown output fail-closed. */ }
       }
       const charCount = this.sendSttResponse(fromId, msg.id, result, entry.extra !== undefined);
-      this.log({ id: msg.id, fromId, model, status: "done", startedAt, charCount });
+      this.log({ id: msg.id, ...requester, model, status: "done", startedAt, charCount });
     } catch (err) {
       // Same capability-mismatch special case as handleTts, for the
       // transcribe() side (e.g. synthesize configured but transcribe isn't).
       if (err instanceof MistaiError && err.code === "ENDPOINT_NOT_CONFIGURED") {
         rejectVoiceRequest(this.send, fromId, msg.id, "stt");
-        this.log({ id: msg.id, fromId, model, status: "error", startedAt, charCount: 0, detail: ERROR_CODE_UNSUPPORTED_SERVICE });
+        this.log({ id: msg.id, ...requester, model, status: "error", startedAt, charCount: 0, detail: ERROR_CODE_UNSUPPORTED_SERVICE });
         return;
       }
       const message = err instanceof Error ? err.message : String(err);
       this.voiceError(fromId, msg.id, message, err instanceof MistaiError ? err.remoteCode : undefined);
-      this.log({ id: msg.id, fromId, model, status: "error", startedAt, charCount: 0, detail: message });
+      this.log({ id: msg.id, ...requester, model, status: "error", startedAt, charCount: 0, detail: message });
     } finally {
       try { recordUsage?.(outputChars); } catch { /* Host recorder failure. */ } finally { release(); }
     }

@@ -285,7 +285,8 @@ assignable. Returned audio uses the provider's actual MIME type.
   default to 120 s; HTTP adapter deadlines are 600 s / 300 s respectively.
   Set longer consumer deadlines when required. Host callbacks own cancellation.
 - For direct transport integrations prefer `voiceConsumer.handleMessage(fromId, msg)`
-  and `rejectByProvider` on disconnect. Share `createVoiceInferenceLimiter()`
+  and `rejectByProvider` on disconnect. On the provider side pass the `sender` from
+  `onMessage` as the third argument of `handleMessage`. Share `createVoiceInferenceLimiter()`
   with provider services for an 8-total / 2-per-peer inference limit. STT buffer
   limits: 4 streams/peer, 32 total, 64 MiB total, 60 s idle cleanup.
 
@@ -480,7 +481,8 @@ and `encodeOaiStream`. Normal and streaming chunks have distinct encoding rules.
 ### Peer identity and capabilities
 
 `NetworkOptions.peerAuth?: PeerAuthOptions`, `ConsumerClientOptions.peerAuth`
-and `OaiTunnelClientOptions.peerAuth` enable mistl DID peer authentication.
+and `OaiTunnelClientOptions.peerAuth` enable mistl DID peer authentication and
+encrypted peer sessions.
 Pass the same `peerAuth` to `createRoomConsumers` for scoped consumers and
 Room providers. The identity may be a `DidIdentity` from
 the `/identity` subpath or an external `PeerIdentitySigner` (`did`, async
@@ -502,15 +504,47 @@ await network.join(roomId)
 ```
 
 `Network.id` can initially be empty for an authenticated network;
-`await network.resolveId()` returns the derived identity. `verifiedDid(peerId)`
-returns the current verified DID if available. `peerAuth.capabilities` supplies
+`await network.resolveId()` returns the derived identity.
+
+A node ID in a message is only what the sender states. Use it as the reply
+address, never to decide access. `onMessage(fromId, msg, sender)` passes the
+proven sender: `sender` is an `AuthenticatedPeer` (`did`, `node`, `nodeIds`,
+`room`) if the message arrived in a peer session, otherwise the bare node ID.
+`isAuthenticatedPeer(sender)` tells them apart; objects you build yourself do not
+pass. Hand `sender` on to the provider services and the authorizer:
+
+```ts
+const authorizer = new ProviderAuthorizer(network, () => ({ mode: 'allowlist', allow: [{ subject: did }] }), usageMeter)
+const provider = new ProviderService(
+  (to, msg) => network.send(to, msg), callLlm,
+  { authorize: (_fromId, sender) => authorizer.authorize(sender) },
+)
+// In the network callbacks:
+onMessage: (fromId, msg, sender) => void provider.handleMessage(fromId, msg, sender)
+```
+
+If `sender` is left out, every message counts as unauthenticated: open providers
+keep working, and allowlists refuse everybody.
+
+| `Network` member | Meaning |
+|---|---|
+| `sessionPeer(peerId)` | The `AuthenticatedPeer` of the current session with this node, if any |
+| `verifiedDid(peerId)`, `verifiedNodeIds(peerId)` | DID and node IDs of that session |
+| `helloDid(peerId)` | DID of the last signed hello. For display and discovery only |
+| `usesSessions(peerId)` | Whether plain messages that state this node are refused |
+| `onPeerSecured(peerId)` | Callback: the first session came up. Discard what this node ID announced before and ask again |
+| `onSendFailed(peerId, error)` | Callback: messages were given up because no session came up |
+
+`onVerifiedChange` reports hellos, so it must not decide access either.
+`peerAuth.capabilities` supplies
 held signed grants; callbacks include `onVerifiedChange`, `onReject`,
 `onCapabilityDelivered`, `onCapabilityPresented`, `onCapabilitySent`,
 `onCapabilityRevoked` and `onError`. `onCapabilitySent` is not a remote ACK.
 `trustedIssuers` can be specified globally or per service. Network methods
 `addCapability`, `heldCapabilities`, `addIssuedCapability`, `issuedCapabilities`,
 `deliverCapability`, `revokeCapability`, `presentedCapabilities` and
-`checkPeerCapability` support host policy integration.
+`checkPeerCapability` support host policy integration. The last two take the
+`sender`; for a bare node ID they find nothing.
 
 The `/identity` subpath contains the full signing and capability toolkit
 (`createDidHello`, `verifyDidHello`, `issueCapability`, `checkCapability`,
@@ -521,8 +555,11 @@ authorization or billing system. `ProviderAuthorizer` implements AI policy
 checks with deny, verified allow, valid capability, then open/allowlist mode;
 `ProviderAuthorizationPolicy` accepts `allow` / `deny` rules (`subject`,
 optional `expiresAt` in Unix ms), default `limits` and per-subject `overrides`.
-A `subject` is a DID or node ID. For a verified peer, a node ID rule matches both
-the 64-bit and the `k1` ID of the same DID, and both share one usage quota.
+A `subject` is a DID or node ID. `allow` rules, `overrides` and capabilities apply
+only to an authenticated sender; there a node ID rule matches both the 64-bit and
+the `k1` ID of the DID, and both share one usage quota. `deny` rules also apply to
+the node ID an unauthenticated sender states. In `useNetworkProvider`, a custom
+`authorize` receives `sender` as well.
 `RoomProviderService` and `useNetworkProvider` accept `authorizationPolicy`
 and an optional host-owned `ProviderUsageMeter`. The meter is in-memory and
 reserves request counts and records output characters when the host supplies

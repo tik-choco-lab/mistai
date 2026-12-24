@@ -11,6 +11,9 @@ import { FakeMistNode, SlowInitFakeMistNode } from "./fake-node.js";
 import { createDidIdentity } from "../identity/didKey.js";
 import { nodeIdForDid } from "../identity/mistl-sign.js";
 import { createDidHello, verifyDidHello } from "../identity/peer-auth.js";
+import { isAuthenticatedPeer, type MessageSender } from "../session/peer.js";
+import { isSessionFrame } from "../session/links.js";
+import { SessionPeer } from "./session-peer.js";
 import { issueCapability, encodeCapabilityPresent, encodeCapabilityDeliver, verifyCapabilityRevoke } from "../identity/capability.js";
 
 describe("Network", () => {
@@ -39,7 +42,7 @@ describe("Network", () => {
     await network.join("room1");
 
     node.emit(EVENT_RAW, "peer1", encode({ v: 1, type: "provider_hello" }));
-    expect(onMessage).toHaveBeenCalledWith("peer1", { v: 1, type: "provider_hello" });
+    expect(onMessage).toHaveBeenCalledWith("peer1", { v: 1, type: "provider_hello" }, "peer1");
 
     node.emit(EVENT_PEER_CONNECTED, "peer2", null);
     expect(onPeerConnected).toHaveBeenCalledWith("peer2");
@@ -57,7 +60,7 @@ describe("Network", () => {
     const bytes = encode({ v: 1, type: "consumer_hello" });
     const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
     node.emit(EVENT_RAW, "peer1", buffer);
-    expect(onMessage).toHaveBeenCalledWith("peer1", { v: 1, type: "consumer_hello" });
+    expect(onMessage).toHaveBeenCalledWith("peer1", { v: 1, type: "consumer_hello" }, "peer1");
   });
 
   it("silently drops raw payloads that fail to decode", async () => {
@@ -123,6 +126,7 @@ describe("Network", () => {
 
 describe("Network DID transport", () => {
   const decodeRaw = (payload: Uint8Array) => JSON.parse(new TextDecoder().decode(payload));
+  const isRevoke = (sent: { payload: Uint8Array }) => !isSessionFrame(sent.payload) && decodeRaw(sent.payload).t === "mistl-cap-revoke-v1";
 
   it("derives the node id before transport creation and sends the initial signed hello", async () => {
     const identity = await createDidIdentity();
@@ -156,35 +160,39 @@ describe("Network DID transport", () => {
     const holderNode = await nodeIdForDid(holder.did);
     const now = Date.now();
     const cap = await issueCapability({ identity: provider, aud: holder.did, nbf: now, exp: now + 60_000 });
-    const hello = await createDidHello({ identity: holder, room: "room", node: holderNode, re: true, now });
     const onVerifiedChange = vi.fn();
     const onCapabilityPresented = vi.fn();
     let network!: Network;
     const observed: unknown[] = [];
-    const onMessage = vi.fn((peer: string) => {
-      observed.push({ did: network.verifiedDid(peer), grants: network.presentedCapabilities(peer) });
+    let sender!: MessageSender;
+    const onMessage = vi.fn((_peer: string, _msg: unknown, from: MessageSender) => {
+      sender = from;
+      observed.push({ did: isAuthenticatedPeer(from) && from.did, grants: network.presentedCapabilities(from) });
     });
     const node = new FakeMistNode(await nodeIdForDid(provider.did));
     network = new Network({ createNode: () => node, peerAuth: { identity: provider, onVerifiedChange, onCapabilityPresented }, callbacks: { onMessage } });
     try {
       await network.join("room");
-      node.emit(EVENT_RAW, holderNode, JSON.stringify(hello), "room");
-      node.emit(EVENT_RAW, holderNode, encodeCapabilityPresent(cap), "room");
-      node.emit(EVENT_RAW, holderNode, encode({ v: 1, type: "consumer_hello" }), "room");
+      const peer = await SessionPeer.create(holder, node);
+      await peer.hello();
+      await Promise.all([peer.open("ai"), peer.open("capability")]);
+      await peer.send("capability", encodeCapabilityPresent(cap));
+      await peer.send("ai", { v: 1, type: "consumer_hello" });
       await vi.waitFor(() => expect(onMessage).toHaveBeenCalledTimes(1));
       expect(observed).toEqual([{ did: holder.did, grants: [cap] }]);
       expect(onVerifiedChange).toHaveBeenCalledWith(expect.objectContaining({ node: holderNode, did: holder.did, reason: "verified" }));
       expect(onCapabilityPresented).toHaveBeenCalledWith(holderNode, cap);
-      expect(await network.checkPeerCapability(holderNode, { svc: "ai", act: "infer", res: "*" })).toMatchObject({ ok: true });
+      expect(network.verifiedDid(holderNode)).toBe(holder.did);
+      expect(await network.checkPeerCapability(sender, { svc: "ai", act: "infer", res: "*" })).toMatchObject({ ok: true });
+      expect(await network.checkPeerCapability(holderNode, { svc: "ai", act: "infer", res: "*" })).toBeUndefined();
       node.emit(EVENT_PEER_DISCONNECTED, holderNode, null, "room");
       expect(network.verifiedDid(holderNode)).toBeUndefined();
       expect(network.presentedCapabilities(holderNode)).toEqual([]);
-      expect(await network.checkPeerCapability(holderNode, { svc: "ai", act: "infer", res: "*" })).toBeUndefined();
       expect(onVerifiedChange).toHaveBeenLastCalledWith(expect.objectContaining({ reason: "disconnected", did: undefined }));
     } finally { network.destroy(); }
   });
 
-  it("accepts delivered grants from the verified issuer and presents them back", async () => {
+  it("accepts delivered grants from the issuer's session and presents them back", async () => {
     const [issuer, holder] = await Promise.all([createDidIdentity(), createDidIdentity()]);
     const issuerNode = await nodeIdForDid(issuer.did);
     const node = new FakeMistNode(await nodeIdForDid(holder.did));
@@ -195,16 +203,19 @@ describe("Network DID transport", () => {
     const network = new Network({ createNode: () => node, peerAuth: { identity: holder, onCapabilityDelivered, onCapabilitySent } });
     try {
       await network.join("room");
-      const hello = await createDidHello({ identity: issuer, room: "room", node: issuerNode, re: false, now });
-      node.emit(EVENT_RAW, issuerNode, JSON.stringify(hello), "room");
+      const peer = await SessionPeer.create(issuer, node);
+      await peer.hello();
+      // Plain text proves nothing about the sender.
       node.emit(EVENT_RAW, issuerNode, encodeCapabilityDeliver(cap), "room");
+      await vi.waitFor(() => expect(network.helloDid(issuerNode)).toBe(issuer.did));
+      await peer.open("capability");
+      expect(network.heldCapabilities).toEqual([]);
+      await peer.send("capability", encodeCapabilityDeliver(cap));
       await vi.waitFor(() => expect(onCapabilitySent).toHaveBeenCalledWith(issuerNode, cap));
       expect(onCapabilityDelivered).toHaveBeenCalledWith(cap);
       expect(network.heldCapabilities).toEqual([cap]);
-      expect(node.sent.map(s => decodeRaw(s.payload).t)).toEqual([
-        "mistl-did-hello-v1", "mistl-did-hello-v1", "mistl-cap-present-v1",
-      ]);
-      expect(node.sent[2]).toMatchObject({ toId: issuerNode, delivery: DELIVERY_RELIABLE, roomId: "room" });
+      await vi.waitFor(() => expect(peer.messages("capability")).toEqual([{ t: "mistl-cap-present-v1", cap }]));
+      expect(node.sent.every(s => isSessionFrame(s.payload) || decodeRaw(s.payload).t === "mistl-did-hello-v1")).toBe(true);
     } finally { network.destroy(); }
   });
 
@@ -219,14 +230,13 @@ describe("Network DID transport", () => {
     try {
       expect(await network.addIssuedCapability(cap)).toBe(true);
       await network.join("room");
-      node.emit(EVENT_RAW, holderNode, JSON.stringify(await createDidHello({ identity: holder, room: "room", node: holderNode, re: true, now })), "room");
-      node.emit(EVENT_RAW, holderNode, encodeCapabilityPresent(cap), "room");
+      await (await SessionPeer.create(holder, node)).send("capability", encodeCapabilityPresent(cap));
       await vi.waitFor(() => expect(network.presentedCapabilities(holderNode)).toEqual([cap]));
       expect(network.revokeCapability(cap.id)).toBe(true);
       expect(network.presentedCapabilities(holderNode)).toEqual([]);
       expect(network.issuedCapabilities).toEqual([{ cap, revoked: true }]);
-      await vi.waitFor(() => expect(node.sent.some(s => decodeRaw(s.payload).t === "mistl-cap-revoke-v1")).toBe(true));
-      const revoke = node.sent.find(s => decodeRaw(s.payload).t === "mistl-cap-revoke-v1")!;
+      await vi.waitFor(() => expect(node.sent.some(isRevoke)).toBe(true));
+      const revoke = node.sent.find(isRevoke)!;
       expect(await verifyCapabilityRevoke(revoke.payload, {
         now: Date.now(), peerDid: issuer.did, fromNode: issuerNode, trustedIssuers: [issuer.did],
       })).toMatchObject({ ids: [cap.id] });
