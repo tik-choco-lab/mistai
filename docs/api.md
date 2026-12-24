@@ -521,6 +521,8 @@ authorization or billing system. `ProviderAuthorizer` implements AI policy
 checks with deny, verified allow, valid capability, then open/allowlist mode;
 `ProviderAuthorizationPolicy` accepts `allow` / `deny` rules (`subject`,
 optional `expiresAt` in Unix ms), default `limits` and per-subject `overrides`.
+A `subject` is a DID or node ID. For a verified peer, a node ID rule matches both
+the 64-bit and the `k1` ID of the same DID, and both share one usage quota.
 `RoomProviderService` and `useNetworkProvider` accept `authorizationPolicy`
 and an optional host-owned `ProviderUsageMeter`. The meter is in-memory and
 reserves request counts and records output characters when the host supplies

@@ -13,7 +13,7 @@
 // its own serializer. String escaping and integer formatting of
 // `JSON.stringify` match serde_json (escapes only `"`, `\\` and U+0000-001F,
 // `\b\f\n\r\t` short forms, lowercase `\u00xx`, non-ASCII emitted raw).
-import { signStringWithDidIdentity, verifyStringWithDid, isEd25519DidKey, type DidIdentity } from "./didKey.js";
+import { ed25519PublicKeyFromDidKey, signStringWithDidIdentity, verifyStringWithDid, isEd25519DidKey, type DidIdentity } from "./didKey.js";
 
 /** External signer (HSM, extension, worker...) for an Ed25519 did:key. */
 export interface PeerIdentitySigner {
@@ -178,12 +178,50 @@ export async function verifyMistlMessage(message: Record<string, unknown>, did: 
   }
 }
 
-/** node id = lowercase hex of the first 8 bytes of SHA-256(UTF8(DID)). */
-export async function nodeIdForDid(did: string): Promise<string> {
+async function sha256HexPrefix(input: Uint8Array<ArrayBuffer>, bytes: number): Promise<string> {
   const subtle = globalThis.crypto?.subtle;
   if (!subtle) throw new Error("Web Crypto is not available");
-  const digest = new Uint8Array(await subtle.digest("SHA-256", encoder.encode(did)));
-  return Array.from(digest.subarray(0, 8), (b) => b.toString(16).padStart(2, "0")).join("");
+  const digest = new Uint8Array(await subtle.digest("SHA-256", input));
+  return Array.from(digest.subarray(0, bytes), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * Our own node id = lowercase hex of the first 8 bytes of SHA-256(UTF8(DID)).
+ * To check a peer's id, use nodeIdMatchesDid(): peers may use the k1 form.
+ */
+export async function nodeIdForDid(did: string): Promise<string> {
+  return sha256HexPrefix(encoder.encode(did), 8);
+}
+
+const BOUND_NODE_ID = /^k1[0-9a-f]{32}$/;
+const BOUND_NODE_ID_DOMAIN = encoder.encode("mistlib/node-id/v1\0");
+
+/**
+ * mistlib's key-bound node id: "k1" + lowercase hex of the first 16 bytes of
+ * SHA-256("mistlib/node-id/v1" || 0x00 || raw Ed25519 public key).
+ */
+async function boundNodeIdForDid(did: string): Promise<string | undefined> {
+  const publicKey = ed25519PublicKeyFromDidKey(did);
+  if (!publicKey) return undefined;
+  const input = new Uint8Array(BOUND_NODE_ID_DOMAIN.length + publicKey.length);
+  input.set(BOUND_NODE_ID_DOMAIN);
+  input.set(publicKey, BOUND_NODE_ID_DOMAIN.length);
+  return `k1${await sha256HexPrefix(input, 16)}`;
+}
+
+/**
+ * Whether a peer's transport node id belongs to `did`. An id shaped like
+ * k1 + 32 lowercase hex must equal the key-bound id, with no fallback to the
+ * 64-bit form; anything else must equal nodeIdForDid(did).
+ */
+export async function nodeIdMatchesDid(nodeId: string, did: string): Promise<boolean> {
+  return nodeId === await (BOUND_NODE_ID.test(nodeId) ? boundNodeIdForDid(did) : nodeIdForDid(did));
+}
+
+/** Every node id `did` may use: the 64-bit id first, then the key-bound one. */
+export async function nodeIdsForDid(did: string): Promise<string[]> {
+  const bound = await boundNodeIdForDid(did);
+  return [await nodeIdForDid(did), ...(bound ? [bound] : [])];
 }
 
 /** 128-bit random as 32 lowercase hex chars (hello nonce / capability id). */

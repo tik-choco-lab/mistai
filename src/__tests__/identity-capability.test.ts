@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { createDidIdentity, type DidIdentity } from "../identity/didKey.js";
-import { signMistlMessage, verifyMistlMessage } from "../identity/mistl-sign.js";
+import { nodeIdForDid, signMistlMessage, verifyMistlMessage } from "../identity/mistl-sign.js";
+import { boundNodeId } from "./bound-node-id.js";
 import {
   CapabilityPresenter,
   checkCapability,
@@ -320,6 +321,18 @@ describe("present / deliver wrappers", () => {
 });
 
 describe("revoke", () => {
+  it("accepts either node id form of the issuer and rejects others", async () => {
+    const [p, other] = await ids(2);
+    const revoke = await createCapabilityRevoke({ identity: p, ids: ["0123456789abcdef0123456789abcdef"], now: NOW });
+    const from = (fromNode: string) => verifyCapabilityRevoke(revoke, { now: NOW, peerDid: p.did, trustedIssuers: [p.did], fromNode });
+    const bound = await boundNodeId(p);
+    expect(await from(await nodeIdForDid(p.did))).toEqual(revoke);
+    expect(await from(bound)).toEqual(revoke);
+    for (const bad of [await boundNodeId(other), `k1${bound.slice(2).toUpperCase()}`, `K${bound.slice(1)}`, bound.slice(0, -1), `${bound}0`]) {
+      expect(await from(bad)).toBeUndefined();
+    }
+  });
+
   it("signs, verifies and enforces skew / id count / tampering", async () => {
     const [p, h] = await ids(2);
     const cap = await issueCapability({ identity: p, aud: h.did, nbf: NOW, exp: NOW + DAY });

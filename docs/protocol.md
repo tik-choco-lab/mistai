@@ -347,6 +347,14 @@ multicodec prefix and public key; node ID is the lowercase hex of the first
 eight bytes of SHA-256 of the UTF-8 DID. Authentication must derive this ID
 before initializing the node. `nodeIdForDid()` implements that derivation.
 
+A peer may instead use mistlib's key-bound node ID: `k1` followed by the
+lowercase hex of the first 16 bytes of SHA-256 over the UTF-8 string
+`mistlib/node-id/v1`, one zero byte and the raw 32-byte Ed25519 public key.
+Receivers pick the expected value from the shape of the sender's node ID: exactly
+`k1` + 32 lowercase hex must equal the key-bound value and never falls back to
+the 64-bit one; anything else must equal the 64-bit value. `nodeIdMatchesDid()`
+implements this check. mistai still uses the 64-bit form for its own ID.
+
 `mistl-did-hello-v1` contains `t`, `room`, `node`, `fromId`, `ts` (Unix ms),
 `nonce`, optional boolean `re` (default false) and `signature` (unpadded
 base64url Ed25519). Hello size is limited to 2048 bytes, timestamp skew to

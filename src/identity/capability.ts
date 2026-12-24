@@ -19,7 +19,7 @@ import {
   utf8Length,
   verifyMistlMessage,
   type MistlSigningIdentity,
-  nodeIdForDid,
+  nodeIdMatchesDid,
 } from "./mistl-sign.js";
 
 export const CAPABILITY_TYPE = "mistl-cap-v1";
@@ -474,7 +474,7 @@ export async function verifyCapabilityRevoke(data: unknown, ctx: CapabilityRevok
   if (msg.fromId !== ctx.peerDid || !ctx.trustedIssuers.includes(msg.fromId)) return undefined;
   if (ctx.fromNode !== undefined) {
     try {
-      if (await nodeIdForDid(msg.fromId) !== ctx.fromNode) return undefined;
+      if (!await nodeIdMatchesDid(ctx.fromNode, msg.fromId)) return undefined;
     } catch { return undefined; }
   }
   if (Math.abs(ctx.now - msg.ts) > CAP_REVOKE_MAX_SKEW_MS) return undefined;

@@ -376,6 +376,11 @@ ${this.selfDid}`; }
     return this.roomId === null ? undefined : this.auth?.verifiedDid(this.roomId, peerId);
   }
 
+  /** Every node id the peer's verified DID may use (64-bit first), or [] when unverified. */
+  verifiedNodeIds(peerId: string): readonly string[] {
+    return this.roomId === null ? [] : this.auth?.verifiedNodeIds(this.roomId, peerId) ?? [];
+  }
+
   /** Live presented capabilities bound to the current verified peer. */
   presentedCapabilities(peerId: string): SignedCapability[] {
     const did = this.verifiedDid(peerId);

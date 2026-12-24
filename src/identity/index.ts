@@ -14,6 +14,7 @@ export * from "./pairing.js";
 // mistl peer auth / capabilities (mistl-did-hello-v1, mistl-cap-v1)
 export {
   nodeIdForDid,
+  nodeIdMatchesDid,
   mistlCanonicalJson,
   mistlSigningPayload,
   signMistlMessage,

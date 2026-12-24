@@ -120,6 +120,13 @@ export class ProviderAuthorizer {
   dropPeer(peer: string): void { this.pending.delete(peer); }
   destroy(): void { this.closed = true; this.pending.clear(); }
 
+  /** A verified peer is also matched by its DID's other node id, so switching
+   * between the 64-bit and k1 forms cannot shed a deny rule or a limit. */
+  private subjectMatcher(peer: string): (subject: string) => boolean {
+    const did = this.network.verifiedDid(peer), nodeIds = this.network.verifiedNodeIds(peer);
+    return subject => subject === peer || (did !== undefined && subject === did) || nodeIds.includes(subject);
+  }
+
   get restrictedDiscovery(): boolean {
     const policy = this.policy();
     return (policy?.mode !== undefined && policy.mode !== "open") || Boolean(policy?.deny?.length);
@@ -131,7 +138,8 @@ export class ProviderAuthorizer {
     const policy = this.policy();
     if (!policy) return true;
     const did = this.network.verifiedDid(peer);
-    const active = (rule: ProviderAccessRule) => (rule.subject === peer || rule.subject === did) &&
+    const matches = this.subjectMatcher(peer);
+    const active = (rule: ProviderAccessRule) => matches(rule.subject) &&
       (rule.expiresAt === undefined || rule.expiresAt > Date.now());
     if (policy.deny?.some(active)) return false;
     if (policy.mode === undefined || policy.mode === "open" || (did && policy.allow?.some(active))) return true;
@@ -145,7 +153,7 @@ export class ProviderAuthorizer {
     outstanding.add(attempt);
     this.pending.set(peer, outstanding);
     const did = this.network.verifiedDid(peer);
-    const matches = (subject: string) => subject === peer || (did !== undefined && subject === did);
+    const matches = this.subjectMatcher(peer);
     const active = (rule: ProviderAccessRule) => matches(rule.subject) && (rule.expiresAt === undefined || rule.expiresAt > Date.now());
     try {
       if (policy.deny?.some(active)) throw forbidden();
@@ -173,8 +181,9 @@ export class ProviderAuthorizer {
     const { policy, did, cap } = await this.access(peer);
     if (this.closed || this.network.currentRoomId === null || this.network.verifiedDid(peer) !== did ||
         (cap && (cap.cap.exp <= Date.now() || !this.network.presentedCapabilities(peer).some(c => c.id === cap.cap.id && c.fromId === cap.cap.fromId)))) throw forbidden();
-    const limits = policy.overrides?.find(rule => rule.subject === peer || rule.subject === did)?.limits ?? policy.limits;
-    return this.usage.reserve([{ id: `node:${peer}`, limits },
+    const matches = this.subjectMatcher(peer);
+    const limits = policy.overrides?.find(rule => matches(rule.subject))?.limits ?? policy.limits;
+    return this.usage.reserve([{ id: `node:${this.network.verifiedNodeIds(peer)[0] ?? peer}`, limits },
       ...(cap ? [{ id: `cap:${cap.cap.id}`, limits: cap.limits }] : [])], Date.now(), outputMetered);
   }
   /** System One has no generated-text accounting contract; retain its existing

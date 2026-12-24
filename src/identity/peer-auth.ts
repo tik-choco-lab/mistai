@@ -12,6 +12,8 @@ import {
   isPlainObject,
   mistlCanonicalJson,
   nodeIdForDid,
+  nodeIdMatchesDid,
+  nodeIdsForDid,
   parseMistlWire,
   randomHex128,
   signMistlMessage,
@@ -145,7 +147,7 @@ export async function checkDidHello(msg: unknown, ctx: VerifyDidHelloContext): P
   if (typeof parsed.node !== "string" || parsed.node !== ctx.fromNode) return { ok: false, reason: "node_mismatch" };
   if (!isMistlDid(parsed.fromId)) return { ok: false, reason: "bad_did" };
   try {
-    if (await nodeIdForDid(parsed.fromId) !== ctx.fromNode) return { ok: false, reason: "did_mismatch" };
+    if (!await nodeIdMatchesDid(ctx.fromNode, parsed.fromId)) return { ok: false, reason: "did_mismatch" };
   } catch {
     return { ok: false, reason: "bad_did" };
   }
@@ -276,6 +278,8 @@ export interface PeerAuthSessionOptions {
 
 interface VerifiedEntry {
   did: string;
+  /** All node ids of the DID, so rules written for one form cover the other. */
+  nodeIds: readonly string[];
   expiresAt: number;
 }
 
@@ -377,6 +381,7 @@ export class PeerAuthSession {
     const ticket = {};
     pending.add(ticket);
     const result = await checkDidHello(data, { room, fromNode, now: this.timers.now() });
+    const nodeIds = result.ok ? await nodeIdsForDid(result.did) : [];
     if (this.pending.get(key) !== pending) return true;
     pending.delete(ticket);
     if (!pending.size) this.pending.delete(key);
@@ -392,7 +397,7 @@ export class PeerAuthSession {
       return true;
     }
     const isNew = !this.verified.get(room)?.has(fromNode);
-    const rejection = this.store(room, fromNode, result.did, now + PEER_AUTH_VERIFIED_TTL_MS);
+    const rejection = this.store(room, fromNode, result.did, nodeIds, now + PEER_AUTH_VERIFIED_TTL_MS);
     if (rejection) {
       this.options.onReject?.(room, fromNode, rejection);
       return true;
@@ -421,6 +426,11 @@ export class PeerAuthSession {
       return undefined;
     }
     return entry.did;
+  }
+
+  /** Every node id the verified DID may use (64-bit first), or [] when unverified. */
+  verifiedNodeIds(room: string, node: string): readonly string[] {
+    return this.verifiedDid(room, node) === undefined ? [] : this.verified.get(room)?.get(node)?.nodeIds ?? [];
   }
 
   /** Snapshot of live verified peers in a room. */
@@ -469,7 +479,7 @@ export class PeerAuthSession {
     return this.timers.monotonicNow?.() ?? this.timers.now();
   }
 
-  private store(room: string, node: string, did: string, expiresAt: number): DidHelloRejectReason | undefined {
+  private store(room: string, node: string, did: string, nodeIds: readonly string[], expiresAt: number): DidHelloRejectReason | undefined {
     let map = this.verified.get(room);
     const existing = map?.get(node);
     if (existing) {
@@ -488,7 +498,7 @@ export class PeerAuthSession {
       map = new Map();
       this.verified.set(room, map);
     }
-    map.set(node, { did, expiresAt });
+    map.set(node, { did, nodeIds, expiresAt });
     this.verifiedCount += 1;
   }
 
