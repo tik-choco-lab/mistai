@@ -665,7 +665,7 @@ describe("PeerSessionLinks limits", () => {
     const [data] = one.seal("room", right, "ai", bytes("alive"), 0)!;
     expect(await two.receive("room", left, data, 0)).toMatchObject({ outcome: "message" });
     expect(await handshake(60_000)).toMatchObject({ outcome: "established" });
-  });
+  }, 60_000); // 1300 key agreements: seconds of CPU, far more on a busy machine.
 
   it("drops a handshake whose room was left while it was being checked", async () => {
     const { one, two, left, right } = await links();

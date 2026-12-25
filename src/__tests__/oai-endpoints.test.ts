@@ -130,7 +130,9 @@ describe("OAI endpoint policy", () => {
     expect(oaiUpstreamPath(clips, "resolved+motion model")).toBe(clips.path);
     expect(extractOaiModel(endpoint("GET", "/motion/clips?model=a+b"))).toEqual({ ok: true, model: "a b" });
     expect(extractOaiModel(endpoint("GET", "/motion/skeletons/a+b"))).toEqual({ ok: true, model: "a+b" });
-    for (const path of ["/motion/clips?model=a&model=b", "/motion/clips?model=%", "/motion/clips?model=a#b", "/motion/skeletons/%2F", "/motion/skeletons/%2e%2e", "/motion/skeletons/a/b", "/motion/skeletons/a?foo=bar"]) {
+    for (const path of ["/motion/clips?model=a&model=b", "/motion/clips?model=%", "/motion/clips?model=a#b", "/motion/skeletons/%2F", "/motion/skeletons/%2e%2e", "/motion/skeletons/a/b", "/motion/skeletons/a?foo=bar",
+      "/motion/skeletons/..\\..\\..\\admin", "/motion/skeletons/a\\b", "/motion/skeletons/.\t.", "/motion/skeletons/.\n.", "/motion/skeletons/a#b", "/motion/skeletons/a b",
+      "/motion/clips?model=a&mo\tdel=b", "/motion/clips?model=a&mo\ndel=b", "/motion/clips?model=a&\rmodel=b"]) {
       expect(resolveOaiEndpoint("GET", path)).toMatchObject({ allowed: false, code: "REQUEST_REJECTED" });
     }
     expect(resolveOaiEndpoint("GET", "/motion/clips")).toMatchObject({ status: 400, code: "MISSING_REQUIRED_PARAMETER" });

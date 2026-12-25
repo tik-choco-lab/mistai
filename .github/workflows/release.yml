@@ -17,21 +17,38 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Runs for pull requests too, so it only gets a read-only token.
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          check-latest: true
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npm test
+
   release:
+    needs: check
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
       id-token: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           check-latest: true
           registry-url: https://registry.npmjs.org
-      - run: npm ci
-      - run: npx tsc --noEmit
-      - run: npm test
+      # This job can publish, so dependencies do not get to run install scripts.
+      - run: npm ci --ignore-scripts
+      - run: npm run build
       - id: version
         run: |
           v=$(node -p "require('./package.json').version") name=$(node -p "require('./package.json').name")
@@ -41,7 +58,7 @@ jobs:
           else
             echo "publish=true" >> "$GITHUB_OUTPUT"
           fi
-      - if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && steps.version.outputs.publish == 'true'
+      - if: steps.version.outputs.publish == 'true'
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |

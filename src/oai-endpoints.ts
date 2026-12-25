@@ -123,8 +123,12 @@ function percentDecode(value: string): string | undefined {
 
 // oai_tunnel.rs:105-148. Clips permits other query fields and forwards them verbatim.
 function motionModel(path: string): string | OaiEndpointRejection {
+  // Forwarded as received, but URL parsers drop tabs and newlines: "mo<TAB>del=b" would become a second model.
+  if (/[\x00-\x1f\x7f]/u.test(path)) return reject("REQUEST_REJECTED");
   const prefix = "/motion/skeletons/";
   if (path.startsWith(prefix)) {
+    // They also read "\" as "/", trim spaces and cut at "#", which would name another upstream path.
+    if (/[\\# ]/u.test(path)) return reject("REQUEST_REJECTED");
     const model = percentDecode(path.slice(prefix.length));
     return model && model.trim() && !model.includes("/") && model !== "." && model !== ".."
       ? model : reject("REQUEST_REJECTED");
