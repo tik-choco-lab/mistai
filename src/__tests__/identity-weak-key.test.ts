@@ -8,7 +8,6 @@ import {
   publicKeyMultibaseFromEd25519,
   verifyStringWithDid,
 } from "../identity/didKey.js";
-import { verifyDelegation } from "../identity/delegation.js";
 import { isMistlDid } from "../identity/mistl-sign.js";
 import { verifyWire } from "../identity/wire.js";
 
@@ -66,10 +65,6 @@ describe("weak Ed25519 public keys", () => {
     expect(await verifyStringWithDid(did, "payload one", CONSTANT_SIGNATURE)).toBe(false);
     expect(await verifyStringWithDid(did, "payload two", CONSTANT_SIGNATURE)).toBe(false);
     expect(await verifyWire({ fromId: did, body: "hi", signature: CONSTANT_SIGNATURE })).toBe(false);
-    expect(await verifyDelegation({
-      v: 1, root: did, leaf: "did:key:z6Mko9hTggMwjSTEaJaPUfE6tqcy2xvU6BnNq3e3o8qVBiyH",
-      iat: "2026-01-01T00:00:00.000Z", exp: "2026-02-01T00:00:00.000Z", sig: CONSTANT_SIGNATURE,
-    }, { now: new Date("2026-01-15T00:00:00.000Z") })).toBe(false);
   });
 
   it("does not load a stored identity with a weak key", () => {

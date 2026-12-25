@@ -447,6 +447,132 @@
       }
     },
     {
+      "id": "delegation-v1-for-chat",
+      "input": "{\"exp\":\"2027-03-11T00:00:00.000Z\",\"iat\":\"2027-01-10T00:00:00.000Z\",\"leaf\":\"did:key:z6Mko9hTggMwjSTEaJaPUfE6tqcy2xvU6BnNq3e3o8qVBiyH\",\"root\":\"did:key:z6Mkon3Necd6NkkyfoGoHxid2znGc59LU3K7mubaRcFbLfLX\",\"sig\":\"vbCseEyfn605jc4bA0JacIpMJpvMEL1PmA8U5ZGwT8WbKx7aWHcGhBdMwtxrbrhqHFOZtmfD5mwUG5AlmpKsBg\",\"v\":1}",
+      "context": {
+        "at": 1799542800000,
+        "now": 1799542800000,
+        "timeProven": false,
+        "holder": "did:key:z6Mko9hTggMwjSTEaJaPUfE6tqcy2xvU6BnNq3e3o8qVBiyH",
+        "verifier": "did:key:z6MkmtWtY63GQVBrpMyRJWEzsnxfsGkemu6CtMDwGTv4RYj2",
+        "use": "chat",
+        "act": "post",
+        "res": "room-jp",
+        "trustedRoots": [],
+        "states": []
+      },
+      "expected": {
+        "accepted": false,
+        "reason": "schema"
+      }
+    },
+    {
+      "id": "delegation-v1-for-profile",
+      "input": "{\"exp\":\"2027-03-11T00:00:00.000Z\",\"iat\":\"2027-01-10T00:00:00.000Z\",\"leaf\":\"did:key:z6Mko9hTggMwjSTEaJaPUfE6tqcy2xvU6BnNq3e3o8qVBiyH\",\"root\":\"did:key:z6Mkon3Necd6NkkyfoGoHxid2znGc59LU3K7mubaRcFbLfLX\",\"sig\":\"vbCseEyfn605jc4bA0JacIpMJpvMEL1PmA8U5ZGwT8WbKx7aWHcGhBdMwtxrbrhqHFOZtmfD5mwUG5AlmpKsBg\",\"v\":1}",
+      "context": {
+        "at": 1799542800000,
+        "now": 1799542800000,
+        "timeProven": false,
+        "holder": "did:key:z6Mko9hTggMwjSTEaJaPUfE6tqcy2xvU6BnNq3e3o8qVBiyH",
+        "verifier": "did:key:z6MkmtWtY63GQVBrpMyRJWEzsnxfsGkemu6CtMDwGTv4RYj2",
+        "use": "profile",
+        "act": "publish",
+        "res": "room-jp",
+        "trustedRoots": [],
+        "states": []
+      },
+      "expected": {
+        "accepted": false,
+        "reason": "schema"
+      }
+    },
+    {
+      "id": "delegation-v1-for-tunnel",
+      "input": "{\"exp\":\"2027-03-11T00:00:00.000Z\",\"iat\":\"2027-01-10T00:00:00.000Z\",\"leaf\":\"did:key:z6Mko9hTggMwjSTEaJaPUfE6tqcy2xvU6BnNq3e3o8qVBiyH\",\"root\":\"did:key:z6Mkon3Necd6NkkyfoGoHxid2znGc59LU3K7mubaRcFbLfLX\",\"sig\":\"vbCseEyfn605jc4bA0JacIpMJpvMEL1PmA8U5ZGwT8WbKx7aWHcGhBdMwtxrbrhqHFOZtmfD5mwUG5AlmpKsBg\",\"v\":1}",
+      "context": {
+        "at": 1799542800000,
+        "now": 1799542800000,
+        "timeProven": false,
+        "holder": "did:key:z6Mko9hTggMwjSTEaJaPUfE6tqcy2xvU6BnNq3e3o8qVBiyH",
+        "verifier": "did:key:z6MkmtWtY63GQVBrpMyRJWEzsnxfsGkemu6CtMDwGTv4RYj2",
+        "use": "tunnel",
+        "act": "connect",
+        "res": "tcp/127.0.0.1/8080",
+        "trustedRoots": [],
+        "states": [
+          "{\"devices\":[{\"added\":1799452800000,\"did\":\"did:key:z6Mko9hTggMwjSTEaJaPUfE6tqcy2xvU6BnNq3e3o8qVBiyH\",\"kind\":\"browser\"}],\"next\":null,\"pred\":null,\"prev\":null,\"revoked\":{\"devices\":[],\"grants\":[]},\"root\":\"did:key:z6Mkon3Necd6NkkyfoGoHxid2znGc59LU3K7mubaRcFbLfLX\",\"seq\":1,\"sig\":\"U7OASocK5dUzIYSKCJ33u0F7NntPOwp2wuM92UEvgvc5l7i0I2X-YXf7cD9WNJnIurhobkZbn7huaTPACJCvDA\",\"t\":\"mist-state\",\"ts\":1799539200000,\"v\":1}"
+        ]
+      },
+      "expected": {
+        "accepted": false,
+        "reason": "schema"
+      }
+    },
+    {
+      "id": "delegation-v1-for-file-sign",
+      "input": "{\"exp\":\"2027-03-11T00:00:00.000Z\",\"iat\":\"2027-01-10T00:00:00.000Z\",\"leaf\":\"did:key:z6Mko9hTggMwjSTEaJaPUfE6tqcy2xvU6BnNq3e3o8qVBiyH\",\"root\":\"did:key:z6Mkon3Necd6NkkyfoGoHxid2znGc59LU3K7mubaRcFbLfLX\",\"sig\":\"vbCseEyfn605jc4bA0JacIpMJpvMEL1PmA8U5ZGwT8WbKx7aWHcGhBdMwtxrbrhqHFOZtmfD5mwUG5AlmpKsBg\",\"v\":1}",
+      "context": {
+        "at": 1799542800000,
+        "now": 1799542800000,
+        "timeProven": false,
+        "holder": "did:key:z6Mko9hTggMwjSTEaJaPUfE6tqcy2xvU6BnNq3e3o8qVBiyH",
+        "verifier": "did:key:z6MkmtWtY63GQVBrpMyRJWEzsnxfsGkemu6CtMDwGTv4RYj2",
+        "use": "file-sign",
+        "act": "sign",
+        "res": "*",
+        "trustedRoots": [],
+        "states": []
+      },
+      "expected": {
+        "accepted": false,
+        "reason": "schema"
+      }
+    },
+    {
+      "id": "delegation-v1-for-agreement",
+      "input": "{\"exp\":\"2027-03-11T00:00:00.000Z\",\"iat\":\"2027-01-10T00:00:00.000Z\",\"leaf\":\"did:key:z6Mko9hTggMwjSTEaJaPUfE6tqcy2xvU6BnNq3e3o8qVBiyH\",\"root\":\"did:key:z6Mkon3Necd6NkkyfoGoHxid2znGc59LU3K7mubaRcFbLfLX\",\"sig\":\"vbCseEyfn605jc4bA0JacIpMJpvMEL1PmA8U5ZGwT8WbKx7aWHcGhBdMwtxrbrhqHFOZtmfD5mwUG5AlmpKsBg\",\"v\":1}",
+      "context": {
+        "at": 1799542800000,
+        "now": 1799542800000,
+        "timeProven": false,
+        "holder": "did:key:z6Mko9hTggMwjSTEaJaPUfE6tqcy2xvU6BnNq3e3o8qVBiyH",
+        "verifier": "did:key:z6MkmtWtY63GQVBrpMyRJWEzsnxfsGkemu6CtMDwGTv4RYj2",
+        "use": "agreement",
+        "act": "accept",
+        "res": "contract-1",
+        "trustedRoots": [],
+        "states": [
+          "{\"devices\":[{\"added\":1799452800000,\"did\":\"did:key:z6Mko9hTggMwjSTEaJaPUfE6tqcy2xvU6BnNq3e3o8qVBiyH\",\"kind\":\"browser\"}],\"next\":null,\"pred\":null,\"prev\":null,\"revoked\":{\"devices\":[],\"grants\":[]},\"root\":\"did:key:z6Mkon3Necd6NkkyfoGoHxid2znGc59LU3K7mubaRcFbLfLX\",\"seq\":1,\"sig\":\"U7OASocK5dUzIYSKCJ33u0F7NntPOwp2wuM92UEvgvc5l7i0I2X-YXf7cD9WNJnIurhobkZbn7huaTPACJCvDA\",\"t\":\"mist-state\",\"ts\":1799539200000,\"v\":1}"
+        ]
+      },
+      "expected": {
+        "accepted": false,
+        "reason": "schema"
+      }
+    },
+    {
+      "id": "delegation-v1-as-parent",
+      "input": "{\"act\":[\"infer\"],\"aud\":\"did:key:z6MkvRXNYcE7MMduynWTgeKbDaT1iijDSC8pZqXZc8rHPrf2\",\"exp\":1800144000000,\"id\":\"20202020202020202020202020202020\",\"iss\":\"did:key:z6Mko9hTggMwjSTEaJaPUfE6tqcy2xvU6BnNq3e3o8qVBiyH\",\"nbf\":1799539200000,\"par\":{\"exp\":\"2027-03-11T00:00:00.000Z\",\"iat\":\"2027-01-10T00:00:00.000Z\",\"leaf\":\"did:key:z6Mko9hTggMwjSTEaJaPUfE6tqcy2xvU6BnNq3e3o8qVBiyH\",\"root\":\"did:key:z6Mkon3Necd6NkkyfoGoHxid2znGc59LU3K7mubaRcFbLfLX\",\"sig\":\"vbCseEyfn605jc4bA0JacIpMJpvMEL1PmA8U5ZGwT8WbKx7aWHcGhBdMwtxrbrhqHFOZtmfD5mwUG5AlmpKsBg\",\"v\":1},\"rel\":\"guest\",\"res\":\"*\",\"sig\":\"5fd71-fmqwdkdq3rgYUXnhk4zZ36Z6BFg5njY6RRDP7bf_lhK0PbFmMl7-Y0-TeDzH7tiURc9V2LxOIRCYmUCw\",\"t\":\"mist-grant\",\"use\":\"ai\",\"v\":1}",
+      "context": {
+        "at": 1799542800000,
+        "now": 1799542800000,
+        "timeProven": false,
+        "holder": "did:key:z6MkvRXNYcE7MMduynWTgeKbDaT1iijDSC8pZqXZc8rHPrf2",
+        "verifier": "did:key:z6Mkon3Necd6NkkyfoGoHxid2znGc59LU3K7mubaRcFbLfLX",
+        "use": "ai",
+        "act": "infer",
+        "res": "*",
+        "trustedRoots": [
+          "did:key:z6Mkon3Necd6NkkyfoGoHxid2znGc59LU3K7mubaRcFbLfLX"
+        ],
+        "states": []
+      },
+      "expected": {
+        "accepted": false,
+        "reason": "schema"
+      }
+    },
+    {
       "id": "wrong-action",
       "input": "{\"act\":[\"read\"],\"aud\":\"did:key:z6MkvRXNYcE7MMduynWTgeKbDaT1iijDSC8pZqXZc8rHPrf2\",\"exp\":1800144000000,\"id\":\"10101010101010101010101010101010\",\"iss\":\"did:key:z6Mkon3Necd6NkkyfoGoHxid2znGc59LU3K7mubaRcFbLfLX\",\"nbf\":1799539200000,\"par\":null,\"rel\":\"guest\",\"res\":\"notes/*\",\"sig\":\"VzEAW9Q3y2yRz0DGamGL_pxhvtIiYbADhTJU11q16NIKOU6wMGuYe7NBAEkIqFCF05qrQB4YRq8JPShKExWsBw\",\"t\":\"mist-grant\",\"use\":\"escrow\",\"v\":1}",
       "context": {

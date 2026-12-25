@@ -96,7 +96,7 @@ export interface OaiTunnelClientOptions {
   createNode: (nodeId: string) => MistNodeLike;
   nodeId?: string;
   nodeIdStorageKey: string;
-  /** Optional DID authentication and signed capabilities, as in ConsumerClient. */
+  /** Optional DID authentication and signed grants, as in ConsumerClient. */
   peerAuth?: PeerAuthOptions;
   /** Maximum time to wait for a matching provider announcement. */
   providerWaitTimeoutMs?: number;
@@ -546,9 +546,9 @@ export class OaiTunnelClient {
           if (change.did && change.room === roomId) secured(change.node);
           auth.onVerifiedChange?.(change);
         },
-        onCapabilitySent: (peer, cap) => {
+        onGrantsSent: (peer, grants) => {
           discover(peer, true);
-          auth.onCapabilitySent?.(peer, cap);
+          auth.onGrantsSent?.(peer, grants);
         },
       },
       callbacks: {

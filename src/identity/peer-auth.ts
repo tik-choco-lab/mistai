@@ -272,8 +272,8 @@ export interface PeerAuthSessionOptions {
   transport: PeerAuthTransport;
   /** Whether this session owns outgoing hello traffic for the room. */
   canSendHello?(room: string): boolean;
-  /** Peer session purposes to announce as `ses`. */
-  sessions?: readonly string[];
+  /** Peer session purposes to announce as `ses`, read for each hello. */
+  sessions?: readonly string[] | ((room: string) => readonly string[]);
   /** Every accepted hello, before the reply and onVerifiedChange. */
   onHello?(room: string, node: string, hello: DidHello): void;
   timers?: PeerAuthTimers;
@@ -459,7 +459,7 @@ export class PeerAuthSession {
   private async broadcastHello(room: string): Promise<void> {
     try {
       if (this.options.canSendHello?.(room) === false) return;
-      const hello = await createDidHello({ identity: this.options.identity, room, node: this.options.node, re: false, now: this.timers.now(), ses: this.options.sessions });
+      const hello = await createDidHello({ identity: this.options.identity, room, node: this.options.node, re: false, now: this.timers.now(), ses: this.announcedSessions(room) });
       if (!this.disposed && this.rooms.has(room)) await this.options.transport.broadcast(room, encodeDidHello(hello));
     } catch (error) {
       this.options.onError?.(error);
@@ -469,11 +469,16 @@ export class PeerAuthSession {
   private async sendHello(room: string, node: string, re: boolean): Promise<void> {
     try {
       if (this.options.canSendHello?.(room) === false) return;
-      const hello = await createDidHello({ identity: this.options.identity, room, node: this.options.node, re, now: this.timers.now(), ses: this.options.sessions });
+      const hello = await createDidHello({ identity: this.options.identity, room, node: this.options.node, re, now: this.timers.now(), ses: this.announcedSessions(room) });
       if (!this.disposed && this.rooms.has(room)) await this.options.transport.sendDirect(room, node, encodeDidHello(hello));
     } catch (error) {
       this.options.onError?.(error);
     }
+  }
+
+  private announcedSessions(room: string): readonly string[] | undefined {
+    const { sessions } = this.options;
+    return typeof sessions === "function" ? sessions(room) : sessions;
   }
 
   private sweep(): void {

@@ -1,7 +1,7 @@
 // Grant v1 (`mist-grant`): a signed permission for one purpose. Spec:
 // protocol/docs/plans/auth/grant.md, shared test vectors: auth-grant-v1.json.
-// It is meant to replace DelegationV1 and mistl-cap-v1. How peers exchange
-// grants is not specified yet, so nothing in this package sends them.
+// It replaces DelegationV1 and mistl-cap-v1. grant-exchange.ts sends and stores
+// them for AI access; pairing, state records and renewal belong to mistseed.
 import { isEd25519DidKey, verifyBytesWithDid } from "./didKey.js";
 import { base64UrlUnpaddedToBytes, bytesToBase64UrlUnpadded, mistlCanonicalJson, signMistlBytes, type MistlSigningIdentity } from "./mistl-sign.js";
 import { parseStrictJson, StrictJsonError, type StrictJsonReason } from "./strict-json.js";
@@ -88,8 +88,8 @@ const encoder = new TextEncoder();
 
 interface Purpose { act: readonly string[]; guest: boolean; maxMs: number; defaultMs: number; needsState?: boolean; conflictStops?: boolean; provable?: boolean }
 const PURPOSES = new Map<string, Purpose>([
-  ["chat", { act: ["post"], guest: false, maxMs: 14 * DAY, defaultMs: 7 * DAY }],
-  ["profile", { act: ["publish"], guest: false, maxMs: 14 * DAY, defaultMs: 7 * DAY }],
+  ["chat", { act: ["post"], guest: false, maxMs: 14 * DAY, defaultMs: 14 * DAY }],
+  ["profile", { act: ["publish"], guest: false, maxMs: 14 * DAY, defaultMs: 14 * DAY }],
   ["ai", { act: ["infer"], guest: true, maxMs: 14 * DAY, defaultMs: 7 * DAY }],
   ["escrow", { act: ["read", "write"], guest: true, maxMs: 14 * DAY, defaultMs: 7 * DAY }],
   ["tunnel", { act: ["connect", "stdio"], guest: true, maxMs: DAY, defaultMs: DAY, needsState: true, conflictStops: true }],
@@ -167,6 +167,25 @@ function signingBytes(grant: Omit<GrantV1, "sig"> & { sig?: string }): Uint8Arra
 }
 
 /**
+ * The grant and its parents if every link is well formed, signed by its issuer
+ * and no wider than its parent. Says nothing about time, revocation or trust:
+ * use verifyGrant() to decide on a request.
+ */
+export async function checkGrant(raw: Uint8Array | string): Promise<GrantV1[] | undefined> {
+  try {
+    const links = parseLinks(typeof raw === "string" ? encoder.encode(raw) : raw);
+    for (const [i, link] of links.entries()) {
+      check(i + 1 === links.length || isWithin(link, links[i + 1]), "attenuation");
+      check(await verifyBytesWithDid(link.iss, signingBytes(link), signatureBytes(link.sig)!), "signature");
+    }
+    return links;
+  } catch (error) {
+    if (error instanceof Rejection || error instanceof StrictJsonError) return undefined;
+    throw error;
+  }
+}
+
+/**
  * Checks a grant exactly as received. Without `state` nothing is known about
  * revocations: `tunnel` and `agreement` are refused, other purposes stay valid
  * until they expire.
@@ -221,7 +240,7 @@ export interface IssueGrantOptions extends Pick<GrantV1, "aud" | "rel" | "use" |
   res?: string;
   /** Start in Unix ms. Defaults to now, or the start of `par` if that is later. */
   nbf?: number;
-  /** Defaults to 7 days, or 24 hours for `tunnel` and `agreement`, but never past the end of `par`. */
+  /** Defaults to 14 days for `chat` and `profile`, 24 hours for `tunnel` and `agreement`, 7 days for the others, but never past the end of `par`. */
   ttlMs?: number;
   par?: GrantV1;
   to?: readonly string[];

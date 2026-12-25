@@ -12,13 +12,13 @@ import { getPersistentNodeId } from "./id.js";
 import { isMistlDid, nodeIdForDid, type MistlSigningIdentity } from "./identity/mistl-sign.js";
 import { isSessionFrame, type SessionPurpose } from "./session/links.js";
 import { MISTAI_SESSION_PURPOSES, PeerSessionHub, type SessionMember } from "./session/hub.js";
-import { isAuthenticatedPeer, senderAccount, senderNode, type AuthenticatedPeer, type MessageSender } from "./session/peer.js";
+import { RoomSessionView, type RoomSessions } from "./session/room-sessions.js";
+import { isAuthenticatedPeer, senderNode, type AuthenticatedPeer, type MessageSender } from "./session/peer.js";
 import { isDidHelloWire, PeerAuthSession, type VerifiedPeerChange, type DidHelloRejectReason } from "./identity/peer-auth.js";
+import { checkGrant, encodeGrant, verifyGrant, type GrantCheck, type GrantIssuerState, type GrantResult, type GrantV1 } from "./identity/grant.js";
 import {
-  CAP_DELIVER_TYPE, CAP_PRESENT_TYPE, CapabilityPresenter, IssuedCapabilityStore, PresentedCapabilityStore,
-  capabilityWireType, checkCapability, decodeCapabilityPresent, encodeCapabilityDeliver, verifyCapabilityDeliver, verifyCapabilityPresent,
-  verifyCapabilityRevoke, type CapabilityContext, type CapabilityCheckResult, type CapabilityService, type SignedCapability,
-} from "./identity/capability.js";
+  decodeGrantMessage, encodeGrantMessage, GrantReceiveGate, HeldGrants, readGrant, withRevoked, type PresentedGrant, type PresentingStack,
+} from "./identity/grant-exchange.js";
 
 // Mist event/delivery constants, mirrored from the mistlib web wrapper so the
 // library does not have to import it. Event codes follow the unified
@@ -69,6 +69,17 @@ export interface NetworkCallbacks {
   onPeerSecured?(peerId: string): void;
   /** Messages to a peer that uses sessions were given up because no session came up. */
   onSendFailed?(peerId: string, error: Error): void;
+  /**
+   * A session was set up or renewed for one of `peerAuth.purposes`. A stack that
+   * joins a room later misses those; openSession() returns the peer either way.
+   */
+  onSession?(purpose: SessionPurpose, peer: AuthenticatedPeer): void;
+  /**
+   * What `peer` sent in a session of `purpose`, except `ai`, which goes to
+   * onMessage. Never use it for another purpose. All messages of `capability`
+   * come here too, although Network handles the grants in them itself.
+   */
+  onSessionMessage?(purpose: Exclude<SessionPurpose, "ai">, peer: AuthenticatedPeer, data: Uint8Array): void;
 }
 
 /**
@@ -77,17 +88,35 @@ export interface NetworkCallbacks {
  */
 export interface PeerAuthOptions {
   identity: MistlSigningIdentity;
-  capabilities?: readonly SignedCapability[];
-  /** Additional trusted capability roots, either common to both services or per service. */
-  trustedIssuers?: readonly string[] | Partial<Record<CapabilityService, readonly string[]>>;
+  /**
+   * What this stack uses sessions for; defaults to `ai` and `capability`. An app
+   * for chat or profiles names `chat` or `profile`, and `capability` for grants.
+   */
+  purposes?: readonly SessionPurpose[];
+  /** Grants this node holds, which it presents to the peers that need them. */
+  grants?: readonly (GrantV1 | string)[];
+  /** DIDs besides our own whose `guest` grants count. */
+  trustedIssuers?: readonly string[];
+  /**
+   * What is known from the state records of an issuer, asked for every request.
+   * Without it, a grant that its issuer revoked stays valid until it expires.
+   */
+  state?(issuer: string): GrantIssuerState | undefined;
+  /** Refuses a grant, or everything passed on from it, on this node only. */
+  isRevoked?(grant: GrantV1): boolean;
   /** A signed DID hello was accepted or lapsed. For discovery and display, never for access. */
   onVerifiedChange?(change: VerifiedPeerChange): void;
   onReject?(room: string, node: string, reason: DidHelloRejectReason): void;
-  onCapabilityDelivered?(cap: SignedCapability): void;
-  onCapabilityPresented?(peerId: string, cap: SignedCapability): void;
-  /** Held cap sent locally; no remote registration ACK is implied. */
-  onCapabilitySent?(peerId: string, cap: SignedCapability): void;
-  onCapabilityRevoked?(ids: readonly string[]): void;
+  /**
+   * A peer issued a grant to us. Save it. Only a permission from its issuer for
+   * itself (`guest`) and renewals of held grants are held already: anyone can
+   * call this device theirs, and presenting that ties it to them. Pass a
+   * `device` grant to addGrant() only if it comes from the person you paired with.
+   */
+  onGrantDelivered?(grant: GrantV1): void;
+  onGrantPresented?(peerId: string, grant: GrantV1): void;
+  /** Held grants were sent; the peer does not confirm them. */
+  onGrantsSent?(peerId: string, grants: readonly GrantV1[]): void;
   onError?(error: unknown): void;
 }
 
@@ -117,12 +146,23 @@ function coercePayload(payload: unknown): Uint8Array | string | null {
   }
 }
 
+/** `ses` of a hello of our own. */
+function helloPurposes(data: string): readonly unknown[] {
+  const { ses } = JSON.parse(data) as { ses?: unknown };
+  return Array.isArray(ses) ? ses : [];
+}
+
 // mistl keeps one peer-auth state per transport node. Handles multiplexed on
 // one shared node (consumer, provider, tunnel in the same room) each verify
 // independently, but only the first one with a given DID sends the automatic
 // handshake traffic (hellos, replies, periodic broadcasts, capability
 // presentation); duplicates would trip the remote 1 msg/s capability limit.
 const authSenders = new WeakMap<(nodeId: string) => MistNodeLike, Map<string, Network[]>>();
+
+/** What a peer wants to do. `use` is the purpose of the session its request came in. */
+export type GrantRequest = Pick<GrantCheck, "use" | "act" | "res">;
+/** With every DID in the grant and its node ids, as in PresentedGrant. */
+export type GrantAccess = Extract<GrantResult, { ok: true }> & Pick<PresentedGrant, "parties">;
 
 type PendingMessages = Map<string, { tail: Promise<void> }>;
 
@@ -137,17 +177,20 @@ export class Network {
   private readonly peerAuth?: PeerAuthOptions;
   private readonly selfDid?: string;
   private auth: PeerAuthSession | undefined;
-  private sessions: { hub: PeerSessionHub; member: SessionMember } | undefined;
+  private sessions: { hub: PeerSessionHub; member: SessionMember; stack: PresentingStack } | undefined;
   private authStarted = false;
-  private readonly presenter?: CapabilityPresenter;
-  private readonly issued?: IssuedCapabilityStore;
-  private readonly presented = new PresentedCapabilityStore(() => Date.now(), () => performance.now());
+  private readonly purposes: readonly SessionPurpose[];
+  private readonly held?: HeldGrants;
+  private readonly receiveGate = new GrantReceiveGate();
+  /** What the last hello to the whole room said we use sessions for. */
+  private announced: readonly unknown[] = [];
+  private readonly views = new Set<RoomSessionView>();
   /** Plain messages waiting for a signature check, by stated sender. */
   private readonly pending: PendingMessages = new Map();
   /** The same for messages from sessions, which nobody else can hold up. */
   private readonly securedPending: PendingMessages = new Map();
   private generation = 0;
-  private initialCapabilities?: Promise<void>;
+  private initialGrants?: Promise<void>;
 
   constructor(options: NetworkOptions) {
     this.createNode = options.createNode;
@@ -155,22 +198,12 @@ export class Network {
     this.explicitNodeId = options.nodeId;
     this.nodeId = this.peerAuth ? undefined : options.nodeId ?? getPersistentNodeId(options.nodeIdStorageKey);
     this.callbacks = options.callbacks ?? {};
+    this.purposes = [...this.peerAuth?.purposes ?? MISTAI_SESSION_PURPOSES];
     if (this.peerAuth) {
       const selfDid = this.peerAuth.identity.did;
       if (!isMistlDid(selfDid)) throw new Error("peerAuth identity must be an Ed25519 did:key");
       this.selfDid = selfDid;
-      this.presenter = new CapabilityPresenter({
-        selfDid, sendDirect: (room, node, data) => {
-          if (this.roomId === room && this.isAuthSender(room)) this.sendSecure(node, "capability", new TextEncoder().encode(data));
-        },
-        onPresented: (_room, node, cap) => this.peerAuth?.onCapabilitySent?.(node, cap),
-        onError: this.peerAuth.onError,
-      });
-      this.issued = new IssuedCapabilityStore({
-        identity: this.peerAuth.identity,
-        broadcast: data => { if (this.roomId !== null) this.sendAuth(this.roomId, null, data); },
-        onError: this.peerAuth.onError,
-      });
+      this.held = new HeldGrants(selfDid);
     }
   }
 
@@ -203,8 +236,8 @@ export class Network {
     const nodeId = this.peerAuth ? await this.resolveId() : this.id;
     if (this.disposed || generation !== this.generation) return;
     if (this.peerAuth) {
-      this.initialCapabilities ??= this.loadInitialCapabilities();
-      await this.initialCapabilities;
+      this.initialGrants ??= this.loadInitialGrants();
+      await this.initialGrants;
     }
     if (this.disposed || generation !== this.generation) return;
     const node = this.createNode(nodeId);
@@ -221,15 +254,23 @@ export class Network {
       this.auth = new PeerAuthSession({
         identity: this.peerAuth.identity, node: nodeId,
         canSendHello: room => this.isAuthSender(room),
-        sessions: MISTAI_SESSION_PURPOSES,
-        onHello: (room, peer, hello) => this.sessions?.hub.announced(room, peer, hello.ses),
+        sessions: room => this.sessions?.hub.purposes(room) ?? this.purposes,
+        onHello: (room, peer, { ses }) => {
+          this.sessions?.hub.announced(room, peer, ses);
+          if (Array.isArray(ses) && this.purposes.some(purpose => ses.slice(0, 16).includes(purpose))) this.eachView(view => view.joined(peer));
+        },
         transport: {
           sendDirect: (room, peer, data) => this.sendAuth(room, peer, data, true),
-          broadcast: (room, data) => this.sendAuth(room, null, data, true),
+          broadcast: (room, data) => {
+            if (this.isAuthSender(room)) this.announced = helloPurposes(data);
+            this.sendAuth(room, null, data, true);
+          },
         },
         onVerifiedChange: change => {
-          if (change.did !== undefined) this.presenter?.peerVerified(change.room, change.node, change.did);
-          else this.presenter?.peerGone(change.room, change.node);
+          const presenter = this.sessions?.hub.presenter(change.room);
+          if (change.did !== undefined) presenter?.peerVerified(change.node, change.did);
+          // The other stacks of this node may stay when this one leaves.
+          else if (change.reason !== "left") presenter?.peerGone(change.node);
           this.peerAuth?.onVerifiedChange?.(change);
         },
         onReject: this.peerAuth.onReject,
@@ -245,21 +286,35 @@ export class Network {
     if (this.peerAuth) {
       const member: SessionMember = {
         room: roomId,
+        purposes: this.purposes,
         sendRaw: (to, data) => { if (active()) node.sendMessage(to, data, DELIVERY_RELIABLE, roomId); },
         onMessage: (purpose, peer, data) => {
+          if (!active() || !this.purposes.includes(purpose)) return;
+          if (purpose !== "ai") {
+            this.guard(() => this.callbacks.onSessionMessage?.(purpose, peer, data));
+            this.eachView(view => view.message(purpose, peer, data));
+          }
           if (!active()) return;
-          const type = purpose === "capability" ? capabilityWireType(data) : undefined;
+          const grants = purpose === "capability" ? decodeGrantMessage(data) : undefined;
           // A request may rely on the grant that was sent right before it.
-          if (type || (purpose === "ai" && this.securedPending.has(peer.node))) {
+          if (grants || (purpose === "ai" && this.securedPending.has(peer.node))) {
             this.inOrder(this.securedPending, peer.node, active, async current => {
-              if (type) await this.receiveCapability(peer, data, type, current);
+              if (grants) await this.receiveGrants(peer, grants, current);
               else this.dispatchProtocol(peer.node, data, peer);
             });
           } else if (purpose === "ai") this.dispatchProtocol(peer.node, data, peer);
         },
+        onEstablished: (purpose, peer) => {
+          if (!active() || !this.purposes.includes(purpose)) return;
+          if (purpose === "capability") this.sessions?.hub.presenter(roomId).peerVerified(peer.node, peer.did, true);
+          this.guard(() => this.callbacks.onSession?.(purpose, peer));
+          this.eachView(view => view.established(purpose, peer));
+        },
         onSecured: (peer, purpose, via) => {
+          const did = this.helloDid(peer);
+          if (active() && purpose === "capability" && via === "hello" && did) this.sessions?.hub.presenter(roomId).peerVerified(peer, did, true);
           // A first hello is about to be reported through onVerifiedChange.
-          if (active() && purpose === "ai" && (via === "session" || this.helloDid(peer))) this.callbacks.onPeerSecured?.(peer);
+          if (active() && purpose === "ai" && this.purposes.includes("ai") && (via === "session" || this.helloDid(peer))) this.callbacks.onPeerSecured?.(peer);
         },
         onSendFailed: (peer, purpose, error) => {
           if (!active()) return;
@@ -267,7 +322,11 @@ export class Network {
           this.peerAuth?.onError?.(error);
         },
       };
-      this.sessions = { hub: PeerSessionHub.join(this.peerAuth.identity, nodeId, member), member };
+      const hub = PeerSessionHub.join(this.peerAuth.identity, nodeId, member);
+      const stack: PresentingStack = { held: this.held!, onPresented: (peer, grants) => this.guard(() => this.peerAuth?.onGrantsSent?.(peer, grants)) };
+      this.sessions = { hub, member, stack };
+      hub.presenter(roomId).join(stack);
+      this.eachView(view => view.entered(roomId, hub.nodes(roomId, this.purposes)));
     }
     node.onEvent((eventType, fromId, payload, eventRoom) => {
       if (!active() || (eventRoom && eventRoom !== roomId)) return;
@@ -280,12 +339,10 @@ export class Network {
         }
         if (this.auth) {
           const hello = isDidHelloWire(bytes);
-          const capType = capabilityWireType(bytes);
-          if (hello || capType || this.pending.has(fromId)) {
+          if (hello || this.pending.has(fromId)) {
             const data = typeof bytes === "string" ? bytes : bytes.slice();
-            this.inOrder(this.pending, fromId, active, async current => {
+            this.inOrder(this.pending, fromId, active, async () => {
               if (hello) await this.auth?.handleMessage(roomId, fromId, data);
-              else if (capType) await this.receiveCapability(fromId, data, capType, current);
               else this.dispatchPlain(fromId, data);
             });
             return;
@@ -298,7 +355,7 @@ export class Network {
           const connection = {};
           connected.set(fromId, connection);
           void this.auth.peerConnected(roomId, fromId).then(() => {
-            if (active() && connected.get(fromId) === connection) this.callbacks.onPeerConnected?.(fromId);
+            if (active() && connected.get(fromId) === connection) this.guard(() => this.callbacks.onPeerConnected?.(fromId));
           });
         } else this.callbacks.onPeerConnected?.(fromId);
       } else if (eventType === EVENT_PEER_DISCONNECTED) {
@@ -306,7 +363,9 @@ export class Network {
         this.pending.delete(fromId);
         this.securedPending.delete(fromId);
         this.auth?.peerDisconnected(fromId, roomId);
+        this.sessions?.hub.presenter(roomId).peerGone(fromId);
         this.sessions?.hub.disconnected(this.sessions.member, fromId);
+        this.eachView(view => view.left(fromId));
         this.callbacks.onPeerDisconnected?.(fromId);
       }
     });
@@ -317,7 +376,7 @@ export class Network {
       if (active()) {
         this.authStarted = this.auth !== undefined;
         await this.auth?.start();
-        if (active()) this.issued?.start();
+        if (active()) await this.announcePurposes(roomId);
       }
     } catch (error) {
       if (active()) this.leave();
@@ -361,8 +420,19 @@ export class Network {
 ${this.selfDid}`; }
 
   private isAuthSender(room: string): boolean {
-    if (!isSharedNodeScope(this.createNode)) return true;
-    return authSenders.get(this.createNode)?.get(this.authSenderKey(room))?.[0] === this;
+    return !isSharedNodeScope(this.createNode) || this.authSender(room) === this;
+  }
+
+  private authSender(room: string): Network | undefined {
+    return authSenders.get(this.createNode)?.get(this.authSenderKey(room))?.[0];
+  }
+
+  /** The stack that sends the hellos may have joined for fewer purposes than this one. */
+  private async announcePurposes(room: string): Promise<void> {
+    const sender = this.authSender(room);
+    if (!sender || sender === this) return;
+    // One that did not start yet will name ours too.
+    if (sender.authStarted && this.purposes.some(purpose => !sender.announced.includes(purpose))) await sender.auth?.tick();
   }
 
   private registerAuthSender(room: string): void {
@@ -387,64 +457,33 @@ ${this.selfDid}`; }
     }
   }
 
-  private issuers(service?: CapabilityService): readonly string[] {
-    const configured = this.peerAuth?.trustedIssuers;
-    if (!configured) return [];
-    if (Array.isArray(configured)) return configured as readonly string[];
-    const byService = configured as Partial<Record<CapabilityService, readonly string[]>>;
-    return service ? byService[service] ?? [] : [...(byService.ai ?? []), ...(byService.escrow ?? [])];
-  }
-
-  private isRevoked(cap: SignedCapability): boolean {
-    return this.presented.isRevoked(cap) || !!this.issued?.isRevoked(cap);
-  }
-
-  /** Grants count only from their holder's or issuer's session. A revocation
-   * is broadcast in plain text and carries its own signature. */
-  private async receiveCapability(sender: MessageSender, data: Uint8Array | string,
-    type: NonNullable<ReturnType<typeof capabilityWireType>>, active: () => boolean): Promise<void> {
-    if (!this.peerAuth || !this.presenter || !this.presented.allowReceive(senderAccount(sender))) return;
-    const fromId = senderNode(sender);
-    const holds = type === CAP_PRESENT_TYPE || type === CAP_DELIVER_TYPE;
-    const peerDid = isAuthenticatedPeer(sender) ? sender.did : holds ? undefined : this.helloDid(fromId);
-    if (!peerDid) return;
-    const selfDid = this.selfDid!;
-    const now = Date.now();
-    if (type === CAP_PRESENT_TYPE) {
-      // Determine service only to select its trusted roots; verify every signed field afterward.
-      const svc = decodeCapabilityPresent(data)?.cap as Partial<SignedCapability> | undefined;
-      const service = svc?.svc;
-      if (service !== "ai" && service !== "escrow") return;
-      const result = await verifyCapabilityPresent(data, {
-        peerDid, providerDid: selfDid, now, svc: service, trustedIssuers: this.issuers(service),
-        isRevoked: cap => this.isRevoked(cap),
-      });
-      if (result.ok && active() && !this.isRevoked(result.cap) && this.presented.add(result.cap, fromId)) {
-        this.peerAuth.onCapabilityPresented?.(fromId, result.cap);
-      }
-    } else if (type === CAP_DELIVER_TYPE) {
-      const result = await verifyCapabilityDeliver(data, { peerDid, selfDid, now });
-      if (result.ok && active() && !this.isRevoked(result.cap) && this.presenter.add(result.cap)) {
-        this.peerAuth.onCapabilityDelivered?.(result.cap);
-      }
-    } else {
-      const held = this.presenter.heldCapabilities;
-      const revoke = await verifyCapabilityRevoke(data, {
-        now, peerDid, fromNode: fromId,
-        trustedIssuers: [selfDid, ...this.issuers(), ...this.presented.trustedChainIssuers(),
-          ...held.flatMap(cap => {
-            const issuers: string[] = [];
-            for (let link: SignedCapability | undefined = cap; link; link = link.prf) issuers.push(link.fromId);
-            return issuers;
-          })],
-      });
-      if (revoke && active()) {
-        this.presented.applyRevoke(revoke, held);
-        this.presenter.applyRevoke(revoke);
-        this.peerAuth.onCapabilityRevoked?.(revoke.ids);
+  /** `peer` either holds the grant and presents it, or issued it to us. */
+  private async receiveGrants(peer: AuthenticatedPeer, grants: readonly string[], active: () => boolean): Promise<void> {
+    if (!this.receiveGate.allow(peer.did)) return;
+    for (const raw of grants) {
+      const grant = await readGrant(raw);
+      if (!active()) return;
+      if (!grant) continue;
+      const [leaf] = grant.links;
+      if (leaf.aud === peer.did) {
+        if (this.sessions?.hub.presented.add(grant)) this.guard(() => this.peerAuth?.onGrantPresented?.(peer.node, structuredClone(leaf)));
+      } else if (leaf.iss === peer.did && leaf.aud === this.selfDid && leaf.exp > Date.now()) {
+        this.held?.add(grant.links, true);
+        this.guard(() => this.peerAuth?.onGrantDelivered?.(structuredClone(leaf)));
       }
     }
   }
+
+  /** An app's callback must not keep us from the rest of the work. */
+  private guard(run: () => void): void {
+    try { run(); } catch (error) { this.report(error); }
+  }
+  private report(error: unknown): void {
+    try {
+      if (this.peerAuth?.onError) this.peerAuth.onError(error); else console.error("mistai:", error);
+    } catch (second) { console.error("mistai: onError failed", second); }
+  }
+  private eachView(run: (view: RoomSessionView) => void): void { for (const view of [...this.views]) run(view); }
 
   /**
    * The authenticated peer that messages to `peerId` currently go to. For
@@ -453,6 +492,48 @@ ${this.selfDid}`; }
    */
   sessionPeer(peerId: string): AuthenticatedPeer | undefined {
     return this.sessions?.hub.current(this.sessions.member.room, peerId);
+  }
+
+  /**
+   * Sets up a session for one of `peerAuth.purposes`, or returns the peer of the
+   * current one. Rejects if the peer does not answer: treat it as unverified.
+   */
+  async openSession(peerId: string, purpose: SessionPurpose): Promise<AuthenticatedPeer> {
+    if (!this.sessions || !this.purposes.includes(purpose)) throw new Error(`no peer sessions for ${purpose}`);
+    return this.sessions.hub.open(this.sessions.member.room, peerId, purpose);
+  }
+
+  /** Sends in a session of `purpose` and never in plain text. Rejects if none comes up. */
+  async sendInSession(peerId: string, purpose: SessionPurpose, data: Uint8Array): Promise<void> {
+    if (!this.sessions || !this.purposes.includes(purpose)) throw new Error(`no peer sessions for ${purpose}`);
+    await this.sessions.hub.sendSecure(this.sessions.member, peerId, purpose, data);
+  }
+
+  /**
+   * The sessions of the current room, or of the next one before join(), as
+   * mistseed's createAuthRoom() takes them. They end with leave() and go on if
+   * this Network joins the same room again, but not in another one. Call it
+   * before join() to miss nothing. Needs `peerAuth`.
+   */
+  roomSessions(): RoomSessions {
+    if (!this.peerAuth) throw new Error("sessions need peerAuth");
+    const view = new RoomSessionView({
+      purposes: this.purposes,
+      did: (node, purpose) => this.peerSessions(node).did(purpose),
+      open: (node, purpose) => this.openSession(node, purpose),
+      send: (node, purpose, data) => this.sendInSession(node, purpose, data),
+      report: error => this.report(error),
+    });
+    this.views.add(view);
+    if (this.sessions) view.entered(this.sessions.member.room, this.sessions.hub.nodes(this.sessions.member.room, this.purposes));
+    return view;
+  }
+
+  /** The DID that `peerId` proved, by purpose: the `sessions` of mistseed's createPeer(). */
+  peerSessions(peerId: string): { did(purpose: SessionPurpose): string | undefined } {
+    return {
+      did: purpose => this.purposes.includes(purpose) ? this.sessions?.hub.current(this.sessions.member.room, peerId, purpose)?.did : undefined,
+    };
   }
 
   /** DID of the current peer session with `peerId`; see sessionPeer(). */
@@ -473,83 +554,73 @@ ${this.selfDid}`; }
     return this.roomId === null ? undefined : this.auth?.verifiedDid(this.roomId, peerId);
   }
 
-  /** Whether plain text naming this peer is dropped because it uses sessions. */
-  usesSessions(peerId: string): boolean {
-    return this.sessions?.hub.isKnown(peerId, "ai") ?? false;
+  /**
+   * Whether this peer uses sessions for `purpose`. Plain text naming it is then
+   * somebody else's: Network drops it for `ai`, the app has to for the others.
+   */
+  usesSessions(peerId: string, purpose: SessionPurpose = "ai"): boolean {
+    return this.sessions?.hub.isKnown(peerId, purpose) ?? false;
   }
 
-  /** Live presented capabilities of the sender, or of the current session peer for a node id. */
-  presentedCapabilities(sender: MessageSender): SignedCapability[] {
+  /** What the sender presented, or the current session peer of a node id. Not checked for a request yet. */
+  presentedGrants(sender: MessageSender): PresentedGrant[] {
     const peer = isAuthenticatedPeer(sender) ? sender : this.sessionPeer(senderNode(sender));
-    return peer && peer.room === this.roomId
-      ? this.presented.forHolder(peer.did, peer.node).filter(cap => !this.isRevoked(cap)) : [];
+    return peer && peer.room === this.roomId ? this.sessions?.hub.presented.forHolder(peer.did) ?? [] : [];
   }
 
   /**
-   * Provider request-time verification. Pass the `sender` of the request; a
-   * node id is not authenticated and never has a capability. Host still applies
-   * policy and usage limits.
+   * The presented grants that are valid for this request now. Pass the `sender`
+   * of the request; a bare node id has none. A result without a `guest` link
+   * only tells who `person` is, so check that DID against your own rules. Usage
+   * limits (`lim`) are up to the caller.
    */
-  async checkPeerCapability(sender: MessageSender, ctx: Omit<CapabilityContext, "now" | "aud" | "to" | "trustedIssuers" | "isRevoked">): Promise<CapabilityCheckResult | undefined> {
-    if (!isAuthenticatedPeer(sender) || !this.peerAuth) return undefined;
-    const { did } = sender;
-    const generation = this.generation;
-    for (const cap of this.presentedCapabilities(sender)) {
-      const result = await checkCapability(cap, {
-        ...ctx, now: Date.now(), aud: did, to: this.selfDid!,
-        trustedIssuers: this.issuers(cap.svc), isRevoked: link => this.isRevoked(link),
+  async peerGrants(sender: MessageSender, request: GrantRequest): Promise<GrantAccess[]> {
+    if (!isAuthenticatedPeer(sender) || this.isRetired(sender.did)) return [];
+    const { generation } = this;
+    const valid: GrantAccess[] = [];
+    for (const { raw, links, parties } of this.presentedGrants(sender)) {
+      if (links[0].use !== request.use) continue;
+      const result = await verifyGrant(raw, {
+        use: request.use, act: request.act, res: request.res, holder: sender.did, verifier: this.selfDid!, trustedRoots: this.trustedRoots,
+        state: issuer => withRevoked(this.peerAuth?.state?.(issuer), issuer, links, this.peerAuth?.isRevoked),
       });
-      if (result.ok && generation === this.generation &&
-          !this.isRevoked(cap) && cap.exp > Date.now()) return result;
+      if (result.ok) valid.push({ ...result, parties });
     }
-    return undefined;
+    if (generation !== this.generation || this.isRetired(sender.did)) return [];
+    // The first ones may have ended while the others were checked.
+    return valid.filter(({ person, links }) => !this.isRetired(person) && links.every(link => {
+      const state = this.peerAuth?.state?.(link.iss);
+      return link.exp > Date.now() && !this.isRetired(link.iss) && !state?.revokedGrants.has(link.id) && !state?.revokedDevices.has(link.aud) && !this.peerAuth?.isRevoked?.(link);
+    }));
   }
 
-  private async loadInitialCapabilities(): Promise<void> {
-    for (const cap of this.peerAuth?.capabilities ?? []) {
-      if (!await this.addCapability(cap)) this.peerAuth?.onError?.(new Error("invalid or unavailable held capability"));
+  /** Whose `guest` grants count: our own DID and `peerAuth.trustedIssuers`. */
+  get trustedRoots(): string[] { return this.selfDid === undefined ? [] : [this.selfDid, ...this.peerAuth?.trustedIssuers ?? []]; }
+
+  /** Whether another key succeeded this one, so that it proves nothing any more. */
+  isRetired(did: string): boolean { return (this.peerAuth?.state?.(did)?.retiredAt ?? null) !== null; }
+
+  private async loadInitialGrants(): Promise<void> {
+    for (const grant of this.peerAuth?.grants ?? []) {
+      if (!await this.addGrant(grant)) this.peerAuth?.onError?.(new Error("a held grant is invalid, expired or not ours"));
     }
   }
 
-  /** Import a held grant; full verification is performed before scheduling presentation. */
-  async addCapability(cap: SignedCapability): Promise<boolean> {
-    if (!this.peerAuth || !this.presenter || this.disposed) return false;
-    const result = await checkCapability(cap, { now: Date.now(), aud: this.selfDid });
-    return result.ok && !this.isRevoked(result.cap) && this.presenter.add(result.cap);
+  /** Holds a grant issued to us and presents it. False if it is not usable. */
+  async addGrant(grant: GrantV1 | string): Promise<boolean> {
+    const links = await checkGrant(typeof grant === "string" ? grant : encodeGrant(grant));
+    return !!links && !this.disposed && !!this.held?.add(links);
   }
+  /** Stops presenting a held grant. Peers that have it keep it until it expires. */
+  removeGrant(id: string): boolean { return this.held?.remove(id) ?? false; }
+  get heldGrants(): GrantV1[] { return this.held?.grants ?? []; }
 
-  get heldCapabilities(): SignedCapability[] { return this.presenter?.heldCapabilities ?? []; }
-  get issuedCapabilities(): Array<{ cap: SignedCapability; revoked: boolean }> { return this.issued?.records ?? []; }
-
-  /** Record locally issued capabilities (including restored revoked records). */
-  async addIssuedCapability(cap: SignedCapability, revoked = false): Promise<boolean> {
-    if (!this.peerAuth || !this.issued || this.disposed) return false;
-    const result = await checkCapability(cap, { now: Date.now() });
-    if (!result.ok || this.disposed || !this.issued.add(result.cap, revoked)) return false;
-    if (revoked) {
-      const revoke = { fromId: result.cap.fromId, ids: [result.cap.id] };
-      this.presented.applyRevoke(revoke, [result.cap]);
-      this.presenter?.applyRevoke(revoke);
-    }
-    return true;
-  }
-
-  /** Send an issued grant directly to its holder. */
-  deliverCapability(peerId: string, cap: SignedCapability): boolean {
-    const record = this.issued?.records.find(r => r.cap.id === cap.id && r.cap.fromId === cap.fromId && !r.revoked);
-    // The grant is of use to its holder only, so the hello is enough to pick the address.
-    if (!record || (this.verifiedDid(peerId) ?? this.helloDid(peerId)) !== record.cap.aud) return false;
-    this.sendSecure(peerId, "capability", new TextEncoder().encode(encodeCapabilityDeliver(record.cap)));
-    return true;
-  }
-
-  revokeCapability(id: string): boolean {
-    const record = this.issued?.records.find(r => r.cap.id === id);
-    if (!record || !this.issued?.revoke(id)) return false;
-    const revoke = { fromId: record.cap.fromId, ids: [id] };
-    this.presented.applyRevoke(revoke, [record.cap]);
-    this.presenter?.applyRevoke(revoke);
-    return true;
+  /** Sends a grant we issued to its holder. Rejects if it is not for this peer or no session comes up. */
+  async deliverGrant(peerId: string, grant: GrantV1): Promise<void> {
+    if (grant.iss !== this.selfDid) throw new Error("only the issuer delivers a grant");
+    const peer = await this.openSession(peerId, "capability");
+    if (peer.did !== grant.aud) throw new Error("the grant is for somebody else");
+    await this.sendInSession(peerId, "capability", encodeGrantMessage([new TextDecoder().decode(encodeGrant(grant))]));
   }
 
   /** Sends in a peer session to every peer that uses them, in plain text to the others. */
@@ -567,17 +638,22 @@ ${this.selfDid}`; }
     this.auth?.dispose();
     this.auth = undefined;
     this.authStarted = false;
-    this.issued?.stop();
-    this.sessions?.hub.leave(this.sessions.member);
+    if (this.sessions) {
+      const { hub, member, stack } = this.sessions;
+      hub.presenter(member.room).leave(stack);
+      hub.leave(member);
+    }
     this.sessions = undefined;
+    this.announced = [];
     this.node?.leaveRoom();
     this.node = null;
     this.roomId = null;
+    this.eachView(view => view.exited());
   }
 
   destroy(): void {
     this.leave();
     this.disposed = true;
-    this.presenter?.dispose();
+    this.views.clear();
   }
 }

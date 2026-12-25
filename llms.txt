@@ -23,7 +23,7 @@ mistai does not bundle a network. Apps inject a node that implements `MistNodeLi
 - `@tik-choco/mistai/llm-config`: shared connection config (`loadLlmConfig`, `createProvider`, `resolveModel`, `createMemoryLlmConfigStore`). The default store uses browser localStorage key `tc-shared-llm-config-v1`.
 - `@tik-choco/mistai/preact`: `LlmSettings`, hooks such as `useRoomProviders`. `@tik-choco/mistai/ui.css` styles it.
 - `@tik-choco/mistai/dom`: `mountLlmSettings` for non-Preact apps.
-- `@tik-choco/mistai/identity`: DID keys, peer authentication and signed capabilities.
+- `@tik-choco/mistai/identity`: DID keys, peer authentication, signed messages and grants.
 - `@tik-choco/mistai/service-api`: server-side client for the mistl Service API v1.
 
 ## Verify without a UI
@@ -39,6 +39,6 @@ mistai does not bundle a network. Apps inject a node that implements `MistNodeLi
 - [Exported API](https://github.com/tik-choco-lab/mistai/blob/main/docs/exports.md): every export per entry point, generated from the source.
 - [Wire protocol](https://github.com/tik-choco-lab/mistai/blob/main/docs/protocol.md): mistllm-wire v1 messages and the OAI endpoint policy.
 - [Provider compatibility](https://github.com/tik-choco-lab/mistai/blob/main/docs/provider-compat.md): how reasoning effort and other parameters are adapted per upstream.
-- [Identity](https://github.com/tik-choco-lab/mistai/blob/main/docs/identity.md): DID peer authentication and capabilities.
+- [Identity](https://github.com/tik-choco-lab/mistai/blob/main/docs/identity.md): DID peer authentication, grants, and moving from delegations.
 - [Agent skill](https://github.com/tik-choco-lab/mistai/blob/main/skills/mistai/SKILL.md): step-by-step integration and verification for coding agents.
 - [Releases and tags](https://github.com/tik-choco-lab/mistai/tags), [npm](https://www.npmjs.com/package/@tik-choco/mistai).

@@ -5,6 +5,7 @@ import {
   type GrantInput, type IssueCapabilityInput, type Limits,
   type ServiceInfo, type TokenInfo, type Usage, type UsageEventsPage,
 } from "../service-api/index.js";
+import type { GrantV1 } from "../identity/grant.js";
 
 const base = "https://provider.example/service/v1";
 const token = "mst_test";
@@ -48,18 +49,15 @@ const capInput: IssueCapabilityInput = {
   limits: { period: "day", max_requests: 100 }, deliver: true,
 };
 const cap = {
-  t: "mistl-cap-v1", id: capId, fromId: "did:key:<provider>", aud: subject,
-  svc: "ai", act: ["infer"], res: "*", nbf: 1795780800000, exp: 1795867200000,
-  lim: { period: "day", max_requests: 100 }, signature: "<signature>",
-} as const;
+  t: "mist-grant", v: 1, id: capId, iss: "did:key:<provider>", aud: subject, rel: "guest",
+  use: "ai", act: ["infer"], res: "*", nbf: 1795780800000, exp: 1795867200000, par: null,
+  lim: { period: "day", max_requests: 100 }, sig: "<signature>",
+} satisfies GrantV1;
 const capabilities: Capabilities = {
-  issued: [{ cap: { ...cap, act: ["infer"] }, revoked: false }],
-  held: [{ ...cap, act: ["infer"], prf: { ...cap, act: ["infer"] } }],
-  presented: [{
-    node: info.node_id, did: subject,
-    cap: { id: capId, fromId: cap.fromId, aud: subject, svc: "ai", act: ["infer"], res: "*", exp: cap.exp, lim: limits },
-  }],
-  revoked: [{ id: capId, exp: cap.exp, at: cap.nbf }],
+  issued: [{ cap, revoked: false }],
+  held: [{ ...cap, par: cap }],
+  presented: [{ node: info.node_id, did: subject, cap }],
+  revoked: [{ id: capId, at: cap.nbf }],
 };
 
 function mockClient(baseUrl = base) {
@@ -172,7 +170,7 @@ describe("ServiceApiClient", () => {
     for (const ttl_secs of [0, 59, -1, 60.5, 10 * 366 * 86400 + 1, NaN, Infinity]) {
       await expect(client.updateToken(tokenId, { ttl_secs })).rejects.toThrow();
     }
-    await expect(client.issueCapability({ ...capInput, ttl_secs: 366 * 86400 + 1 })).rejects.toThrow("ttl_secs");
+    await expect(client.issueCapability({ ...capInput, ttl_secs: 14 * 86400 + 1 })).rejects.toThrow("ttl_secs");
     for (const limit of [0, 1001, 1.5, NaN, Infinity]) {
       await expect(client.getUsageEvents({ limit })).rejects.toThrow("limit");
     }

@@ -26,7 +26,7 @@ for(const [name,file] of Object.entries(entries)){
 }
 result+='## Integration notes\n\n'+
   '- Core: typed room chat supports local abort, strict model selection and retry control. The OAI tunnel supports buffered bytes, negotiated SSE, multipart and pinned media jobs; see [API reference](api.md) and [wire protocol](protocol.md).\n'+
-  '- Identity: the root exports peer-auth integration types; the `identity` subpath contains the full DID and signed-capability toolkit. `service-api` is a separate server-side HTTP management client.\n\n'+
+  '- Identity: the root exports peer-auth integration types; the `identity` subpath contains the full DID and grant toolkit. `service-api` is a separate server-side HTTP management client.\n\n'+
   '## Settings integration notes\n\n'+
   '- `VoiceListFetcher = (provider: LlmProviderV1, options: { signal: AbortSignal }) => Promise<string[]>` (the standalone `fetchVoices` is unchanged).\n'+
   '- `LlmSettingsProps.tabs?: LlmSettingsTab[]` controls visible tabs and order; `sharingPanel?: ComponentChildren | ((ctx: LlmSettingsSharingContext) => ComponentChildren)` replaces Sharing content.\n'+

@@ -8,7 +8,8 @@ import type {
 const MAX_BODY_BYTES = 64 * 1024;
 // Same bound as authz::expiry (10 * 366 days).
 const MAX_TTL_SECS = 10 * 366 * 24 * 60 * 60;
-const MAX_CAP_TTL_SECS = 366 * 24 * 60 * 60;
+/** 24 hours for `tunnel`, which the server checks. */
+const MAX_CAP_TTL_SECS = 14 * 24 * 60 * 60;
 
 export interface ServiceApiClientOptions {
   baseUrl: string;

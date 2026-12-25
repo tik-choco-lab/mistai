@@ -4,14 +4,8 @@ import { stableStringify } from "../identity/stableStringify.js";
 const keysOf = (json: string) => Object.keys(JSON.parse(json) as object);
 const objectWith = (keys: string[]) => Object.fromEntries(keys.map((key) => [key, 1]));
 
-// Field sets signed (or MAC'd) with stableStringify: this package's own
-// structures, and tc-news / tc-lingo, which sign through this package.
+// Field sets that tc-news and tc-lingo sign with stableStringify.
 const SIGNED_KEYS: Record<string, string[]> = {
-  delegation: ["v", "root", "leaf", "iat", "exp"],
-  "pairing request": ["v", "type", "leaf", "nonce", "app"],
-  "pairing response": ["v", "type", "nonce", "delegation"],
-  "pairing error": ["v", "type", "nonce", "code", "message"],
-  "delegation with sig": ["v", "root", "leaf", "iat", "exp", "sig"],
   "tc-news:article": ["type", "id", "fromId", "fromName", "timestamp", "cid", "fromApp", "delegation"],
   "tc-news:translation": ["type", "id", "articleId", "lang", "fromId", "fromName", "timestamp", "cid", "fromApp", "delegation"],
   "tc-news:program-translation": ["type", "id", "programId", "lang", "fromId", "fromName", "timestamp", "cid", "fromApp", "delegation"],

@@ -276,8 +276,8 @@ export interface PeerSessionLinksOptions {
   identity: MistlSigningIdentity;
   /** Own node id. */
   node: string;
-  /** Purposes this node answers; an INIT for any other one is ignored. */
-  purposes: readonly SessionPurpose[];
+  /** Purposes this node answers in a room; an INIT for any other one is ignored. */
+  purposes: readonly SessionPurpose[] | ((room: string) => readonly SessionPurpose[]);
   /** Tests only: source of session ids and Noise private keys. */
   randomBytes?: (length: number, use: "sid" | "static" | "ephemeral") => Uint8Array;
 }
@@ -302,7 +302,7 @@ function encodeFrame(kind: number, sid: string, ...body: Uint8Array[]): Uint8Arr
 export class PeerSessionLinks {
   private readonly identity: MistlSigningIdentity;
   private readonly node: string;
-  private readonly purposes: readonly SessionPurpose[];
+  private readonly purposes: (room: string) => readonly SessionPurpose[];
   private readonly randomBytes: NonNullable<PeerSessionLinksOptions["randomBytes"]>;
   /** Only the DID identifies a peer, so this key need not outlive us. */
   private readonly staticKey: Uint8Array;
@@ -319,7 +319,8 @@ export class PeerSessionLinks {
   constructor(options: PeerSessionLinksOptions) {
     this.identity = options.identity;
     this.node = options.node;
-    this.purposes = options.purposes;
+    const { purposes } = options;
+    this.purposes = typeof purposes === "function" ? purposes : () => purposes;
     this.randomBytes = options.randomBytes ?? (length => globalThis.crypto.getRandomValues(new Uint8Array(length)));
     this.staticKey = this.randomBytes(32, "static");
   }
@@ -418,7 +419,7 @@ export class PeerSessionLinks {
     const end = 1 + (body[0] ?? 0);
     check(body.length > 0 && end <= body.length, "frame");
     const name = body.subarray(1, end);
-    const purpose = this.purposes.find(purpose => hex(encoder.encode(purpose)) === hex(name));
+    const purpose = this.purposes(room).find(purpose => hex(encoder.encode(purpose)) === hex(name));
     check(purpose, "purpose");
     this.prune(now);
     // Count before the key agreement below, which is what a flood would cost.
@@ -544,7 +545,7 @@ export class PeerSessionLinks {
   }
 
   private linksOf(room: string, peer: string): Link[] {
-    return this.purposes.flatMap(purpose => this.links.get(linkKey(room, peer, purpose)) ?? []);
+    return SESSION_PURPOSES.flatMap(purpose => this.links.get(linkKey(room, peer, purpose)) ?? []);
   }
 
   private sending(room: string, peer: string, purpose: SessionPurpose, now: number): Session | undefined {

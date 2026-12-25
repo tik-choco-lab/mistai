@@ -301,8 +301,7 @@ export function useNetworkProvider(options: UseNetworkProviderOptions): UseNetwo
 
   function announce(network: Network, auth: ProviderAuthorizer, peers: Iterable<string>, peer?: string) {
     if (!auth.restrictedDiscovery) { network.send(peer ?? null, helloMessage()); return; }
-    // The hello goes out in the peer's session, so judge the DID at its other end.
-    for (const id of peer === undefined ? peers : [peer]) void auth.canDiscover(network.sessionPeer(id) ?? id).then(allowed => {
+    for (const id of peer === undefined ? peers : [peer]) void auth.canAnnounce(id).then(allowed => {
       if (allowed && networkRef.current === network) network.send(id, helloMessage());
     });
   }
@@ -359,7 +358,7 @@ export function useNetworkProvider(options: UseNetworkProviderOptions): UseNetwo
       peerAuth: peerAuth && {
         ...peerAuth,
         onVerifiedChange: change => { if (change.did) discoverPeer(change.node); optionsRef.current.peerAuth?.onVerifiedChange?.(change); },
-        onCapabilityPresented: (peer, cap) => { discoverPeer(peer); optionsRef.current.peerAuth?.onCapabilityPresented?.(peer, cap); },
+        onGrantPresented: (peer, grant) => { discoverPeer(peer); optionsRef.current.peerAuth?.onGrantPresented?.(peer, grant); },
       },
       callbacks: {
         onPeerSecured: discoverPeer,

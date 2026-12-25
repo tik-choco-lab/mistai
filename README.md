@@ -11,6 +11,7 @@ Preact settings give apps the same Connections / Tasks / Sharing interface.
 0.10.4 stops the provider/consumer hello ping-pong.
 0.10.5 is the first npm release. It follows mistlib 0.7.1 event codes (peer connected 2, disconnected 3), adds the decision API client (`requestDecision`) and sorts model and voice lists alphabetically.
 0.11.0 adds tool calling, optional DID peer auth and capabilities, error codes, model metadata, binary/multipart/SSE/media jobs in the OAI tunnel, raw voice results, the `/service-api` and `/dom` entry points and an injectable config store. Chat requests no longer fail over automatically unless `retry` is set.
+The release after 0.11.0 is **breaking for apps that use DIDs**: signed grants replace delegations and capabilities, and people have to pair their devices again. See [what to change](docs/identity.md#moving-from-delegations-and-capabilities).
 See the [0.9 migration notes](#migration-from-09-to-010) for provider callbacks.
 The 0.9.0 **breaking 0.x release** replaced presets with `{ providerId, model }`
 references. Rooms are providers, and temperature is never sent upstream. See the

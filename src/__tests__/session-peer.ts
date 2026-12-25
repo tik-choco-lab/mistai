@@ -3,7 +3,7 @@
 import type { DidIdentity } from "../identity/didKey.js";
 import { nodeIdForDid } from "../identity/mistl-sign.js";
 import { createDidHello, encodeDidHello } from "../identity/peer-auth.js";
-import { EVENT_PEER_CONNECTED, EVENT_RAW } from "../node.js";
+import { EVENT_PEER_CONNECTED, EVENT_PEER_DISCONNECTED, EVENT_RAW } from "../node.js";
 import { isSessionFrame, PeerSessionLinks, type SessionPurpose, type SessionReceived } from "../session/links.js";
 import { MISTAI_SESSION_PURPOSES } from "../session/hub.js";
 import { FakeMistNode } from "./fake-node.js";
@@ -102,6 +102,9 @@ export class FakeRoom {
     this.nodes.get(a)?.emit(EVENT_PEER_CONNECTED, b, null, this.name);
     this.nodes.get(b)?.emit(EVENT_PEER_CONNECTED, a, null, this.name);
   }
+
+  /** Tells `to` that the connection with `from` ended. */
+  disconnect(from: string, to: string): void { this.nodes.get(to)?.emit(EVENT_PEER_DISCONNECTED, from, null, this.name); }
 
   sessionFrames(kind?: number): RoomFrame[] {
     return this.frames.filter(frame => isSessionFrame(frame.payload) && (kind === undefined || frame.payload[4] === kind));

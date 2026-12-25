@@ -338,7 +338,7 @@ const res = await tunnel.request(roomId, { path: '/chat/completions', body: JSON
 On the provider side, pass `resolveOaiUpstream` to `useNetworkProvider` rather than constructing
 `OaiTunnelProvider` directly.
 
-## DID peer authentication and capabilities
+## DID peer authentication and grants
 
 With `peerAuth` enabled, `Network` also processes a separate reliable UTF-8
 JSON message family keyed by `t` (not AI `v`/`type`/`kind`). AI wire version
@@ -363,7 +363,7 @@ base64url Ed25519). Hello size is limited to 2048 bytes, timestamp skew to
 transport sender and room, validates the signature and checks replay state.
 Signed bytes are UTF-8 canonical JSON with only the top-level `signature`
 removed, recursive object-key sorting by UTF-8 byte order, array order and
-null retained. This is not the older identity delegation signing format.
+null retained.
 
 On join/peer connection send a signed hello; a valid non-reply hello may
 receive a direct reply (`re:true`), never reply to a reply. Fresh hellos are
@@ -387,7 +387,7 @@ the peer session v1 format shared with mistl; mistai runs its test vectors
 - Frames are binary and start with the bytes `00 6d 73 01`, so they cannot be
   mistaken for JSON messages. Peers without sessions ignore them.
 - mistai uses the purposes `ai` (all AI messages of this document) and
-  `capability` (`mistl-cap-present-v1` and `mistl-cap-deliver-v1`).
+  `capability` ([grants](#grants)). Apps can add others, such as `chat`.
 - With `peerAuth`, mistai opens a session to every peer whose hello lists the
   purpose in `ses`. Until then, and for peers without sessions, AI messages use
   the plain transport and their sender counts as unauthenticated.
@@ -399,45 +399,47 @@ the peer session v1 format shared with mistl; mistai runs its test vectors
   state, for example by a reload, answers with a reset and a new session follows.
 - One page has one node, so all mistai stacks on it share their sessions.
 
-Access rules, capabilities and per-peer limits must use only the DID of the
+Access rules, grants and per-peer limits must use only the DID of the
 session or a signature on the message itself. With an allowlist, a peer without
 a session is refused. A provider open to everybody still answers anonymous peers.
 
-### Capabilities
+### Grants
 
-Signed grants use `mistl-cap-v1`. Required fields: `t`, `id` (32 lowercase
-hex), issuer `fromId`, holder `aud`, `svc` (`ai` / `escrow`), actions `act`
-(`infer` for AI, `read` / `write` for escrow), resource `res` (`*` for AI),
-`nbf`, `exp` (Unix ms), and `signature`. Optional `to` lists up to eight
-provider DIDs, `lim` carries period (`day`, `month`, `total`) and numeric
-usage ceilings, and `prf` is a signed parent grant. The entire capability
-is limited to 8 KiB, the chain to three links, each validity span to 366 days;
-child issuer must equal parent holder and child permissions cannot widen.
-Verification also depends on trusted roots, holder/recipient, current time,
-revocation and requested action/resource. JS numeric fields must be safe integers.
+Permissions are [Grant v1](https://github.com/tik-choco-lab/protocol/blob/develop/docs/plans/auth/grant.md) records
+(`mist-grant`). They travel only in `capability` sessions, as the `grant` message of
+[`mist-auth` v1](https://github.com/tik-choco-lab/protocol/blob/develop/docs/plans/auth/state.md):
 
-| Message | Purpose |
+```json
+{"t":"mist-auth","v":1,"type":"grant","grants":["<grant JSON as a string>"]}
+```
+
+A message carries up to 8 grants. The DID of the session decides what each one is:
+
+| Grant | Meaning |
 |---|---|
-| `mistl-cap-present-v1` (`cap`) | Holder presents grant to a recipient; only in a `capability` session |
-| `mistl-cap-deliver-v1` (`cap`) | Issuer delivers grant to holder; only in a `capability` session |
-| `mistl-cap-revoke-v1` (`fromId`, `ids`, `ts`, `signature`) | Signed revocation; also accepted on the plain transport because the signature proves the issuer |
+| `aud` is the sender | The sender presents it. It counts for requests that the same DID sends in a session of the grant's `use` |
+| `iss` is the sender, `aud` is the receiver | The issuer delivers it. The receiver holds it |
+| Anything else, or a wrong signature | Dropped without an answer |
 
-Present/deliver wrappers are unsigned, so they count only for the DID of the
-session they arrive in; the contained grant is signed. Held
-grants are re-presented every 60 s, spaced about 1.1 s apart; issued revokes
-are resent every 5 min. There is no registration ACK. After authorization,
-discovery may need a fresh `consumer_hello`; retry discovery, not inference.
-Held limit 256 (16/issuer); presented limit 1024 (8/peer); issued limit 1024.
-Anonymous peers remain compatible where allowed by host policy. The host is
-responsible for enforcement (deny, allow, capability, open mode) and metering;
-peer authentication alone does not automatically deny AI messages or debit quotas.
+- A holder presents a grant to the DIDs in its `to`, else to the authority at the root of the chain. A `device` grant without `to`
+  goes to every peer with `capability` sessions, so these learn which person the device belongs to.
+- Held grants are presented again every 60 s, at most one message per 1.1 s to a peer. There is no acknowledgement. After
+  authorization, discovery may need a fresh `consumer_hello`; retry discovery, not inference.
+- An AI request needs `use: "ai"`, `act: "infer"` and `res: "*"`. Grants are verified again for every request.
+- Limits: 256 held (16 per issuer), 1024 presented (16 per peer), and one received message per second after a burst of 4.
+- mistai neither sends nor stores state records, which carry revocations. It hands those messages to the app.
+
+`mistl-cap-v1` and `DelegationV1` are not sent and not accepted.
+
+Anonymous peers remain compatible where allowed by host policy. The host is responsible for enforcement (deny, allow, grant,
+open mode) and metering; peer authentication alone does not automatically deny AI messages or debit quotas.
 
 ## Service API v1 (HTTP, not P2P)
 
 The mistl dashboard exposes `/service/v1` with scoped bearer tokens. It is
 separate from the AI tunnel and DID handshake. `usage` scope reads info,
 usage and usage events; `manage` includes those and grants, infer-token
-management and capabilities. Infer-only tokens cannot call management endpoints.
+management and signed grants. Infer-only tokens cannot call management endpoints.
 Write bodies are JSON objects (64 KiB max, Content-Type and Content-Length
 required); success uses 200/201, errors use `{ "error": { "code", "message" } }`.
 See the [Service API client and endpoints](api.md#mistl-service-api-v1).

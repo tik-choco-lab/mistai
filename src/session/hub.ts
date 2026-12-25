@@ -3,10 +3,11 @@
 // the wire and all see every frame, so exactly one of them may answer it.
 // Port of mistl src/net/session/mod.rs.
 import type { MistlSigningIdentity } from "../identity/mistl-sign.js";
-import { PeerSessionLinks, type SessionPurpose } from "./links.js";
+import { MAX_SESSION_MESSAGE, PeerSessionLinks, SESSION_PURPOSES, type SessionPurpose } from "./links.js";
 import type { AuthenticatedPeer } from "./peer.js";
+import { GrantPresenter, PresentedGrantStore } from "../identity/grant-exchange.js";
 
-/** Purposes mistai runs sessions for, announced as `ses` in the DID hello. */
+/** Purposes a network stack runs sessions for unless it names others. */
 export const MISTAI_SESSION_PURPOSES = ["ai", "capability"] as const satisfies readonly SessionPurpose[];
 
 /** How long one handshake attempt may take before the next one. */
@@ -16,30 +17,43 @@ const ATTEMPTS = 3;
 const RETRY_MS = 5000;
 /** Messages held for one peer while its handshake runs. */
 const MAX_QUEUED_BYTES = 32 * 1024 * 1024;
-const MAX_KNOWN = 4096;
+const MAX_KNOWN = 3 * 4096;
 
 /** One network stack taking part in a room. */
 export interface SessionMember {
   readonly room: string;
+  /** What this stack handles. It is still told about the sessions of the others. */
+  readonly purposes: readonly SessionPurpose[];
   /** Reliable direct send, or a broadcast for null. */
   sendRaw(to: string | null, data: Uint8Array): void;
   onMessage(purpose: SessionPurpose, peer: AuthenticatedPeer, data: Uint8Array): void;
+  /** A handshake with `peer` finished, also when it renews a session. */
+  onEstablished(purpose: SessionPurpose, peer: AuthenticatedPeer): void;
   /** `node` turned out to use sessions. What it got from us in plain text since its hello is lost. */
   onSecured(node: string, purpose: SessionPurpose, via: "hello" | "session"): void;
   /** A message could not be sent because no session came up. */
   onSendFailed(node: string, purpose: SessionPurpose, error: Error): void;
 }
 
-interface Outbound { room: string; queue: { member: SessionMember; data: Uint8Array }[]; bytes: number; canceled: boolean }
+/** `settle` is for messages that must not go out in plain text, whose sender waits for the result. */
+interface Queued { member: SessionMember; data: Uint8Array; settle?: Settle }
+interface Settle { sent(): void; failed(error: Error): void }
+interface Outbound { room: string; purpose: SessionPurpose; queue: Queued[]; bytes: number; canceled: boolean; done?: Promise<void> }
 
 const hubs = new Map<string, PeerSessionHub>();
 // Which peers use sessions outlives a room and its stacks, so that leaving and
 // rejoining does not reopen the way back to plain text.
 const knownPeers = new Map<string, Set<string>>();
+/** Bound to their holder by signature, so they stay valid when the stacks rejoin. */
+const presentedGrants = new Map<string, PresentedGrantStore>();
 
 const peerKey = (room: string, node: string, purpose = "") => JSON.stringify([room, node, purpose]);
 const knownKey = (node: string, purpose: SessionPurpose) => JSON.stringify([node, purpose]);
 const monotonicNow = () => performance.now();
+const leftRoom = () => new Error("the room was left");
+/** One stack's callback must not keep the others from being told. */
+const tell = (run: () => void) => { try { run(); } catch (error) { console.error("mistai: session callback failed", error); } };
+const noSession = (node: string) => new Error(`no authenticated session with ${node}`);
 
 export class PeerSessionHub {
   private readonly links: PeerSessionLinks;
@@ -52,6 +66,9 @@ export class PeerSessionHub {
   private readonly unanswered = new Map<string, number>();
   private readonly waiting = new Set<() => void>();
   private readonly reported = new Set<string>();
+  private readonly presenters = new Map<string, GrantPresenter>();
+  /** What peers presented to any stack of this node. */
+  readonly presented: PresentedGrantStore;
 
   /** Page node ids are derived from the DID, so the id names the identity too. */
   static join(identity: MistlSigningIdentity, node: string, member: SessionMember): PeerSessionHub {
@@ -62,10 +79,37 @@ export class PeerSessionHub {
   }
 
   private constructor(identity: MistlSigningIdentity, private readonly node: string) {
-    this.links = new PeerSessionLinks({ identity, node, purposes: MISTAI_SESSION_PURPOSES });
+    this.links = new PeerSessionLinks({ identity, node, purposes: room => this.purposes(room) });
     let known = knownPeers.get(node);
     if (!known) knownPeers.set(node, known = new Set());
     this.known = known;
+    let presented = presentedGrants.get(node);
+    if (!presented) presentedGrants.set(node, presented = new PresentedGrantStore());
+    this.presented = presented;
+  }
+
+  /** The stacks of a room present their grants together: peers limit grant messages by DID. */
+  presenter(room: string): GrantPresenter {
+    let presenter = this.presenters.get(room);
+    if (!presenter) {
+      this.presenters.set(room, presenter = new GrantPresenter((node, data) => {
+        const member = this.primary(room);
+        if (!member || !this.purposes(room).includes("capability") || !this.isKnown(node, "capability")) return false;
+        void this.sendSecure(member, node, "capability", data).catch(error => tell(() => member.onSendFailed(node, "capability", error)));
+        return true;
+      }));
+    }
+    return presenter;
+  }
+
+  /** Nodes in `room` that use sessions for one of `purposes`. */
+  nodes(room: string, purposes: readonly SessionPurpose[]): string[] {
+    return [...this.present.get(room) ?? []].filter(node => purposes.some(purpose => this.isKnown(node, purpose)));
+  }
+
+  /** What the stacks in `room` handle together, announced as `ses` in the DID hello. */
+  purposes(room: string): SessionPurpose[] {
+    return SESSION_PURPOSES.filter(purpose => this.membersOf(room).some(member => member.purposes.includes(purpose)));
   }
 
   leave(member: SessionMember): void {
@@ -73,32 +117,43 @@ export class PeerSessionHub {
     if (index < 0) return;
     this.members.splice(index, 1);
     const { room } = member;
+    const purposes = this.purposes(room);
+    for (const [key, out] of this.outbound) {
+      if (out.room !== room) continue;
+      for (const entry of out.queue) if (entry.member === member) entry.settle?.failed(leftRoom());
+      out.queue = out.queue.filter(entry => entry.member !== member);
+      out.bytes = out.queue.reduce((sum, { data }) => sum + data.length, 0);
+      if (purposes.includes(out.purpose)) continue;
+      out.canceled = true;
+      this.outbound.delete(key);
+      for (const entry of out.queue) entry.settle?.failed(leftRoom());
+    }
+    this.wake();
     if (!this.members.some(other => other.room === room)) {
       this.links.forgetRoom(room);
       this.present.delete(room);
-      for (const [key, out] of this.outbound) if (out.room === room) { out.canceled = true; this.outbound.delete(key); }
+      this.presenters.delete(room);
       for (const map of [this.inbound, this.unanswered]) for (const key of map.keys()) if (JSON.parse(key)[0] === room) map.delete(key);
-      this.wake();
     }
     if (!this.members.length && hubs.get(this.node) === this) hubs.delete(this.node);
   }
 
   connected(member: SessionMember, node: string): void {
-    if (!this.firstReport(member.room, node)) return;
+    if (!this.firstReport("connected", member.room, node)) return;
     this.links.reconnected(member.room, node);
     this.see(member.room, node);
-    for (const purpose of MISTAI_SESSION_PURPOSES) this.unanswered.delete(peerKey(member.room, node, purpose));
+    for (const purpose of SESSION_PURPOSES) this.unanswered.delete(peerKey(member.room, node, purpose));
   }
 
   disconnected(member: SessionMember, node: string): void {
-    if (!this.firstReport(member.room, node)) return;
+    if (!this.firstReport("disconnected", member.room, node)) return;
     this.links.reconnected(member.room, node);
     this.present.get(member.room)?.delete(node);
   }
 
   /** Every stack reports the same transport event, one right after the other. */
-  private firstReport(room: string, node: string): boolean {
-    const key = peerKey(room, node);
+  private firstReport(event: string, room: string, node: string): boolean {
+    const key = JSON.stringify([event, room, node]);
     if (this.reported.has(key)) return false;
     this.reported.add(key);
     queueMicrotask(() => this.reported.delete(key));
@@ -109,7 +164,7 @@ export class PeerSessionHub {
   announced(room: string, node: string, purposes: unknown): void {
     this.see(room, node);
     if (!Array.isArray(purposes)) return;
-    for (const purpose of MISTAI_SESSION_PURPOSES) {
+    for (const purpose of SESSION_PURPOSES) {
       if (purposes.slice(0, 16).includes(purpose)) this.remember(room, node, purpose, "hello");
     }
   }
@@ -124,11 +179,12 @@ export class PeerSessionHub {
   }
 
   /**
-   * The authenticated peer that messages to `node` go to, in any session. For
-   * outbound decisions; an inbound message carries its own sender.
+   * The authenticated peer that messages to `node` go to, in a session of
+   * `purpose` or in any. For outbound decisions; an inbound message carries its
+   * own sender.
    */
-  current(room: string, node: string): AuthenticatedPeer | undefined {
-    for (const purpose of MISTAI_SESSION_PURPOSES) {
+  current(room: string, node: string, only?: SessionPurpose): AuthenticatedPeer | undefined {
+    for (const purpose of only ? [only] : SESSION_PURPOSES) {
       const peer = this.links.current(room, node, purpose, monotonicNow());
       if (peer) return peer;
     }
@@ -157,9 +213,10 @@ export class PeerSessionHub {
       this.unanswered.delete(peerKey(room, from, received.purpose));
       this.remember(room, from, received.purpose, "session");
       this.wake();
+      for (const member of this.membersOf(room)) tell(() => member.onEstablished(received.purpose, received.peer));
     } else if (received.outcome === "message") {
       this.see(room, from);
-      for (const member of this.membersOf(room)) member.onMessage(received.purpose, received.peer, received.data);
+      for (const member of this.membersOf(room)) tell(() => member.onMessage(received.purpose, received.peer, received.data));
     }
   }
 
@@ -168,23 +225,58 @@ export class PeerSessionHub {
    * use sessions gets the plain message and treats it as unverified.
    */
   send(member: SessionMember, to: string, purpose: SessionPurpose, data: Uint8Array): void {
-    const { room } = member;
+    this.dispatch({ member, data }, to, purpose);
+  }
+
+  /** The same but never in plain text. Resolves once the message is sent, which the peer does not confirm. */
+  sendSecure(member: SessionMember, to: string, purpose: SessionPurpose, data: Uint8Array): Promise<void> {
+    return new Promise((sent, failed) => {
+      // Copied, since the caller may go on using it while a handshake runs.
+      this.dispatch({ member, data: data.slice(), settle: { sent, failed } }, to, purpose);
+    });
+  }
+
+  private dispatch(entry: Queued, to: string, purpose: SessionPurpose): void {
+    const { member, data, settle } = entry, { room } = member;
+    if (!this.members.includes(member)) { this.fail(entry, to, purpose, leftRoom()); return; }
     const key = peerKey(room, to, purpose);
     const running = this.outbound.get(key);
-    if (running) { this.enqueue(running, member, to, purpose, data); return; }
+    if (running) { this.enqueue(running, entry, to, purpose); return; }
     try {
-      if (this.sealAndSend(room, to, purpose, data)) return;
+      if (this.sealAndSend(room, to, purpose, data)) { settle?.sent(); return; }
     } catch (error) {
-      member.onSendFailed(to, purpose, error instanceof Error ? error : new Error(String(error)));
+      this.fail(entry, to, purpose, error instanceof Error ? error : new Error(String(error)));
       return;
     }
-    if (!this.isKnown(to, purpose)) { this.sendRaw(room, to, data); return; }
-    const failed = this.unanswered.get(key);
-    if (failed !== undefined && monotonicNow() - failed < RETRY_MS) { this.fail(member, to, purpose); return; }
-    const out: Outbound = { room, queue: [], bytes: 0, canceled: false };
-    this.enqueue(out, member, to, purpose, data);
+    if (!settle && !this.isKnown(to, purpose)) { this.sendRaw(room, to, data); return; }
+    if (this.gaveUp(key)) { this.fail(entry, to, purpose); return; }
+    const out: Outbound = { room, purpose, queue: [], bytes: 0, canceled: false };
+    this.enqueue(out, entry, to, purpose);
     this.outbound.set(key, out);
-    void this.deliver(key, out, to, purpose);
+    out.done = this.deliver(key, out, to, purpose);
+  }
+
+  /** Sets up a session without anything to send. Rejects if the peer does not answer. */
+  async open(room: string, to: string, purpose: SessionPurpose): Promise<AuthenticatedPeer> {
+    const usable = () => this.links.current(room, to, purpose, monotonicNow());
+    const key = peerKey(room, to, purpose);
+    if (!usable() && !this.gaveUp(key)) {
+      let out = this.outbound.get(key);
+      if (!out) {
+        this.outbound.set(key, out = { room, purpose, queue: [], bytes: 0, canceled: false });
+        out.done = this.deliver(key, out, to, purpose);
+      }
+      await out.done;
+    }
+    const peer = usable();
+    if (!peer) throw noSession(to);
+    return peer;
+  }
+
+  /** Whether the peer did not answer a moment ago. */
+  private gaveUp(key: string): boolean {
+    const failed = this.unanswered.get(key);
+    return failed !== undefined && monotonicNow() - failed < RETRY_MS;
   }
 
   /**
@@ -199,10 +291,12 @@ export class PeerSessionHub {
     }
   }
 
-  private enqueue(out: Outbound, member: SessionMember, to: string, purpose: SessionPurpose, data: Uint8Array): void {
-    if (out.bytes + data.length > MAX_QUEUED_BYTES) { this.fail(member, to, purpose); return; }
-    out.queue.push({ member, data });
-    out.bytes += data.length;
+  private enqueue(out: Outbound, entry: Queued, to: string, purpose: SessionPurpose): void {
+    // Alone, so that it does not fail those it would wait with.
+    if (entry.data.length > MAX_SESSION_MESSAGE) { this.fail(entry, to, purpose, new Error("message too large for a session")); return; }
+    if (out.bytes + entry.data.length > MAX_QUEUED_BYTES) { this.fail(entry, to, purpose); return; }
+    out.queue.push(entry);
+    out.bytes += entry.data.length;
   }
 
   private async deliver(key: string, out: Outbound, to: string, purpose: SessionPurpose): Promise<void> {
@@ -211,7 +305,7 @@ export class PeerSessionHub {
       for (let attempt = 0; attempt < ATTEMPTS && !ready && !out.canceled; attempt += 1) ready = await this.establish(out, to, purpose);
       while (ready && !out.canceled && out.queue.length) {
         if (!this.sealAndSend(out.room, to, purpose, out.queue[0].data)) ready = false;
-        else out.queue.shift();
+        else out.queue.shift()!.settle?.sent();
       }
     } catch (error) {
       ready = false;
@@ -222,7 +316,11 @@ export class PeerSessionHub {
     const now = monotonicNow();
     for (const [entry, at] of this.unanswered) if (now - at >= RETRY_MS) this.unanswered.delete(entry);
     this.unanswered.set(key, now);
-    for (const member of new Set(out.queue.map(entry => entry.member))) this.fail(member, to, purpose);
+    const told = new Set<SessionMember>();
+    for (const entry of out.queue) {
+      if (!entry.settle) { if (told.has(entry.member)) continue; told.add(entry.member); }
+      this.fail(entry, to, purpose);
+    }
   }
 
   /** Runs or joins one handshake attempt. False if it did not finish in time. */
@@ -257,8 +355,9 @@ export class PeerSessionHub {
     return true;
   }
 
-  private fail(member: SessionMember, to: string, purpose: SessionPurpose): void {
-    member.onSendFailed(to, purpose, new Error(`no authenticated session with ${to}`));
+  private fail({ member, settle }: Queued, to: string, purpose: SessionPurpose, error = noSession(to)): void {
+    if (settle) settle.failed(error);
+    else tell(() => member.onSendFailed(to, purpose, error));
   }
 
   private remember(room: string, node: string, purpose: SessionPurpose, via: "hello" | "session"): void {
@@ -267,7 +366,7 @@ export class PeerSessionHub {
     this.known.add(key);
     if (this.known.size > MAX_KNOWN) this.known.delete(this.known.values().next().value!);
     this.unanswered.delete(peerKey(room, node, purpose));
-    for (const member of this.membersOf(room)) member.onSecured(node, purpose, via);
+    for (const member of this.membersOf(room)) tell(() => member.onSecured(node, purpose, via));
   }
 
   private see(room: string, node: string): void {

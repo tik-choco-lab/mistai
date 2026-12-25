@@ -1,4 +1,6 @@
 /** JSON wire types for mistl's dashboard Service API v1. */
+import type { GrantUse, GrantV1 } from "../identity/grant.js";
+
 export type Service = "ai" | "escrow";
 export type ServiceAction = "infer" | "read" | "write";
 export type AccessMode = "open" | "allowlist";
@@ -141,69 +143,44 @@ export interface CreateTokenResult {
 
 export type IssueCapabilityInput = ExpiryInput & {
   aud: string;
-  service: Service;
-  actions: ServiceAction[];
+  /** What the grant is for. */
+  service: GrantUse;
+  actions: string[];
+  /** `*` by default; `<room>/<slot>` for escrow, with `/` in a room name written as `%2F`. */
   resource?: string | null;
   limits?: LimitsInput;
   to?: string[];
   deliver?: boolean;
 };
 
-/** Signed wire JSON. Preserve it unchanged when passing it to the holder. */
-export interface ServiceSignedCapability {
-  t: "mistl-cap-v1";
-  id: string;
-  fromId: string;
-  aud: string;
-  svc: Service;
-  act: ServiceAction[];
-  res: string;
-  /** Unix milliseconds (Rust i64). */
-  nbf: number;
-  exp: number;
-  lim?: LimitsInput;
-  to?: string[];
-  prf?: ServiceSignedCapability;
-  signature: string;
-}
-
 export interface IssueCapabilityResult {
-  cap: ServiceSignedCapability;
+  /** Signed. Pass it to the holder unchanged. */
+  cap: GrantV1;
   /** Delivery sent, not necessarily received. */
   delivered: boolean;
 }
 
 export interface IssuedCapability {
-  cap: ServiceSignedCapability;
+  cap: GrantV1;
   revoked: boolean;
 }
 
-/** Presented entries are summaries, not signed wire objects. */
 export interface PresentedCapability {
   node: string;
   did: string;
-  cap: {
-    id: string;
-    fromId: string;
-    aud: string;
-    svc: Service;
-    act: ServiceAction[];
-    res: string;
-    exp: number;
-    lim: Limits | null;
-  };
+  cap: GrantV1;
 }
 
+/** Refused on this node only. Revocations by an issuer are in its state record. */
 export interface RevokedCapability {
   id: string;
-  /** Unix milliseconds (Rust i64). */
-  exp: number;
+  /** Unix milliseconds. */
   at: number;
 }
 
 export interface Capabilities {
   issued: IssuedCapability[];
-  held: ServiceSignedCapability[];
+  held: GrantV1[];
   presented: PresentedCapability[];
   revoked: RevokedCapability[];
 }

@@ -132,17 +132,18 @@ export {
 } from "./oai-stream.js";
 export * from "./sse.js";
 
-// Only peer-auth integration symbols here; identity storage, delegation and
-// the complete signing/capability toolkit remain on the identity subpath.
+// Only peer-auth integration symbols here; the DID, hello and grant toolkit is
+// on the identity subpath.
 export { nodeIdForDid, type PeerIdentitySigner, type MistlSigningIdentity } from "./identity/mistl-sign.js";
 export type { DidIdentity } from "./identity/didKey.js";
 export type { VerifiedPeerChange, DidHelloRejectReason } from "./identity/peer-auth.js";
 export {
-  checkCapability, verifyCapability, issueCapability,
-  type SignedCapability, type CapabilityService, type CapabilityLimits,
-  type CapabilityPeriod, type CapabilityWireLimits, type CapabilityRejectReason,
-  type CapabilityContext, type CapabilityCheckResult, type IssueCapabilityOptions,
-} from "./identity/capability.js";
+  checkGrant, encodeGrant, issueGrant, verifyGrant,
+  type GrantIssuerState, type GrantLimits, type GrantUse, type GrantV1, type IssueGrantOptions,
+} from "./identity/grant.js";
+export type { PresentedGrant } from "./identity/grant-exchange.js";
+export type { SessionPurpose } from "./session/links.js";
+export type { RoomSession, RoomSessionListener, RoomSessions } from "./session/room-sessions.js";
 export { normalizeModelInfo, isChatModel, providerModelInfo } from "./llm-config.js";
 
 export { createSharedNodeScope } from "./shared-node.js";

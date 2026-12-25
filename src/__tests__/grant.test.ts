@@ -1,8 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import canonicalVectors from "./vectors/canonical-json.json" with { type: "json" };
 import vectors from "./vectors/auth-grant-v1.json" with { type: "json" };
+import messageVectors from "./vectors/auth-message-v1.json" with { type: "json" };
 import { createDidIdentity } from "../identity/didKey.js";
-import { encodeGrant, issueGrant, verifyGrant, type GrantIssuerState, type GrantUse } from "../identity/grant.js";
+import { checkGrant, encodeGrant, issueGrant, verifyGrant, type GrantIssuerState, type GrantUse } from "../identity/grant.js";
+import { decodeGrantMessage, encodeGrantMessage, GrantPresenter, GrantReceiveGate, HeldGrants, PresentedGrantStore, readGrant } from "../identity/grant-exchange.js";
 import { parseStrictJson, StrictJsonError } from "../identity/strict-json.js";
 
 const encoder = new TextEncoder();
@@ -84,6 +86,143 @@ describe("issueGrant", () => {
     await expect(issueGrant(alice, { ...base, act: ["post"], rel: "guest" })).rejects.toThrow("rel");
     await expect(issueGrant(alice, { ...base, act: ["post"], ttlMs: 15 * 86_400_000 })).rejects.toThrow("lifetime");
     await expect(issueGrant(alice, { ...base, act: ["post"], aud: alice.did })).rejects.toThrow("schema");
+    const ends = async (use: GrantUse, act: string) => { const { nbf, exp } = await issueGrant(alice, { ...base, use, act: [act] }); return (exp - nbf) / 86_400_000; };
+    expect([await ends("chat", "post"), await ends("profile", "publish"), await ends("ai", "infer"), await ends("escrow", "read"), await ends("file-sign", "sign"), await ends("tunnel", "connect")])
+      .toEqual([14, 14, 7, 7, 7, 1]);
     expect((await issueGrant(alice, { ...base, act: ["connect"], use: "tunnel" })).exp - Date.now()).toBeLessThanOrEqual(86_400_000);
+  });
+});
+
+describe("auth-message-v1 vectors", () => {
+  for (const { id, kind, input, expected } of messageVectors.cases as { id: string; kind: string; input: { message?: string }; expected: { accepted: boolean; type?: string; count?: number } }[]) {
+    if (kind !== "parse" || input.message === undefined) continue;
+    // Other types of messages are for whoever keeps the state records.
+    it(id, () => expect(decodeGrantMessage(encoder.encode(input.message))?.length).toBe(expected.accepted && expected.type === "grant" ? expected.count : undefined));
+  }
+});
+
+describe("grants held and presented", () => {
+  afterEach(() => { vi.useRealTimers(); });
+  const text = (grant: Parameters<typeof encodeGrant>[0]) => new TextDecoder().decode(encodeGrant(grant));
+
+  it("checks signatures and scope of the whole chain, but not whom to trust", async () => {
+    const [alice, bob, carol] = await Promise.all([createDidIdentity(), createDidIdentity(), createDidIdentity()]);
+    const par = await issueGrant(alice, { aud: bob.did, rel: "guest", use: "ai", act: ["infer"] });
+    const grant = await issueGrant(bob, { aud: carol.did, rel: "guest", use: "ai", act: ["infer"], par });
+    expect((await checkGrant(encodeGrant(grant)))?.map(link => link.id)).toEqual([grant.id, par.id]);
+    expect(await checkGrant(encodeGrant({ ...grant, exp: grant.exp - 1 }))).toBeUndefined();
+    expect(await checkGrant(encodeGrant({ ...grant, par: { ...par, exp: par.exp + 1 } }))).toBeUndefined();
+    expect((await readGrant(text(grant)))?.parties.map(([did]) => did).sort()).toEqual([alice.did, bob.did, carol.did].sort());
+    expect(await readGrant(text(await issueGrant(alice, { aud: bob.did, rel: "device", use: "file-sign", act: ["sign"] })))).toBeUndefined();
+    expect(() => encodeGrantMessage(new Array(9).fill("{}"))).toThrow(RangeError);
+  });
+
+  it("presents to those who need a grant, at most once a second, and again every minute", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
+    const [self, issuer, friend, stranger] = await Promise.all([createDidIdentity(), createDidIdentity(), createDidIdentity(), createDidIdentity()]);
+    const sent: [string, string[]][] = [];
+    const presenter = new GrantPresenter((node, data) => { sent.push([node, decodeGrantMessage(data)!.map(raw => JSON.parse(raw).id)]); return true; });
+    const stack = { held: new HeldGrants(self.did) };
+    presenter.join(stack);
+    const add = async (options: object = {}) => {
+      const grant = await issueGrant(issuer, { aud: self.did, rel: "guest", use: "ai", act: ["infer"], ...options });
+      return { grant, ok: stack.held.add([grant]) };
+    };
+    const forIssuer = await add(), forFriend = await add({ to: [friend.did] });
+    expect((await add({ aud: friend.did })).ok).toBe(false);
+    for (const [node, { did }] of Object.entries({ issuer, friend, stranger })) presenter.peerVerified(node, did);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sent).toEqual([["issuer", [forIssuer.grant.id]], ["friend", [forFriend.grant.id]]]);
+    // A longer one replaces it, a shorter one does not.
+    const renewed = await add({ ttlMs: 8 * 86_400_000 });
+    expect((await add()).ok).toBe(false);
+    expect(stack.held.grants.map(({ id }) => id)).toEqual([forFriend.grant.id, renewed.grant.id]);
+    const device = await add({ rel: "device" });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(sent.slice(2)).toEqual([["stranger", [device.grant.id]]]);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(sent.slice(3)).toEqual([["issuer", [device.grant.id, renewed.grant.id]], ["friend", [device.grant.id, forFriend.grant.id]]]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(sent).toHaveLength(8);
+    vi.setSystemTime(Date.now() + 15 * 86_400_000);
+    expect(stack.held.grants).toEqual([]);
+    presenter.leave(stack);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("keeps the newest 16 of a holder until they expire and slows down who sends many", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "performance"] });
+    const [self, issuer] = await Promise.all([createDidIdentity(), createDidIdentity()]);
+    const store = new PresentedGrantStore();
+    const grants = await Promise.all(Array.from({ length: 17 }, () => issueGrant(issuer, { aud: self.did, rel: "guest", use: "ai", act: ["infer"] })));
+    for (const grant of [...grants, grants[16]]) expect(store.add((await readGrant(text(grant)))!)).toBe(true);
+    expect(store.forHolder(self.did).map(({ links }) => links[0].id)).toEqual(grants.slice(1).map(({ id }) => id));
+    vi.setSystemTime(grants[0].exp);
+    expect(store.forHolder(self.did)).toEqual([]);
+    const gate = new GrantReceiveGate();
+    expect(Array.from({ length: 5 }, () => gate.allow(self.did))).toEqual([true, true, true, true, false]);
+    expect(gate.allow(issuer.did)).toBe(true);
+    vi.advanceTimersByTime(1_000);
+    expect([gate.allow(self.did), gate.allow(self.did)]).toEqual([true, false]);
+  });
+
+  it("presents 16 grants of all stacks in two messages and does not repeat them at a peer's request", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const [self, a, b, peer] = await Promise.all([createDidIdentity(), createDidIdentity(), createDidIdentity(), createDidIdentity()]);
+    const sent: string[][] = [];
+    const presenter = new GrantPresenter((_node, data) => { sent.push(decodeGrantMessage(data)!.map(raw => JSON.parse(raw).id)); return true; });
+    const presented: number[] = [];
+    const stacks = [a, b].map((_, i) => ({ held: new HeldGrants(self.did), onPresented: (_node: string, grants: readonly unknown[]) => { presented[i] = (presented[i] ?? 0) + grants.length; } }));
+    for (const [i, issuer] of [a, b].entries()) for (let n = 0; n < 9; n++) {
+      expect(stacks[i].held.add([await issueGrant(issuer, { aud: self.did, rel: "device", use: "ai", act: ["infer"], lim: { period: "day", max_requests: n } })])).toBe(true);
+    }
+    const [shared] = stacks[0].held.presentable(peer.did);
+    stacks[1].held.add(shared.links);
+    for (const stack of stacks) presenter.join(stack);
+    presenter.peerVerified("peer", peer.did);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sent.map(ids => ids.length)).toEqual([8]);
+    for (let i = 0; i < 5; i++) { presenter.peerVerified("peer", peer.did, true); await vi.advanceTimersByTimeAsync(1_100); }
+    expect(sent.map(ids => ids.length)).toEqual([8, 8]);
+    expect(new Set(sent.flat()).size).toBe(16);
+    expect(presented.reduce((sum, count) => sum + count)).toBeGreaterThanOrEqual(16);
+    presenter.peerVerified("peer", peer.did, true);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(sent).toHaveLength(4);
+    presenter.leave(stacks[0]);
+    expect(vi.getTimerCount()).toBe(1);
+    presenter.leave(stacks[1]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("does not tie us to somebody who sends a grant without being asked", async () => {
+    const [self, issuer, friend] = await Promise.all([createDidIdentity(), createDidIdentity(), createDidIdentity()]);
+    const issue = (by: typeof self, options: object) => issueGrant(by, { aud: self.did, rel: "device", use: "ai", act: ["infer"], ...options });
+    const held = new HeldGrants(self.did);
+    const device = await issue(issuer, {}), parent = await issue(friend, { aud: issuer.did, rel: "guest" });
+    for (const links of [[device], [await issue(issuer, { rel: "guest", to: [friend.did] })], [await issue(issuer, { par: parent }), parent]]) expect(held.add(links, true)).toBe(false);
+    const guest = await issue(issuer, { rel: "guest" });
+    expect(held.add([guest], true)).toBe(true);
+    // The person was accepted before, so this is a renewal.
+    expect(held.add([device])).toBe(true);
+    const renewed = await issue(issuer, { ttlMs: 8 * 86_400_000 });
+    expect(held.add([renewed], true)).toBe(true);
+    expect(held.grants).toEqual([guest, renewed]);
+    expect(held.presentable(friend.did).map(({ links }) => links[0])).toEqual([renewed]);
+    // A guest's device names the guest only to who gave the permission.
+    held.remove(renewed.id);
+    expect(held.add([await issue(issuer, { par: parent }), parent])).toBe(true);
+    expect([held.presentable(issuer.did).length, held.presentable(friend.did).length]).toEqual([1, 1]);
+  });
+
+  it("takes from whoever stored the most when all space is used", async () => {
+    const [issuer, quiet] = await Promise.all([createDidIdentity(), createDidIdentity()]);
+    const base = await issueGrant(issuer, { aud: quiet.did, rel: "guest", use: "ai", act: ["infer"] });
+    const store = new PresentedGrantStore();
+    const add = (aud: string, id: string) => store.add({ raw: "", links: [{ ...base, aud, id }], parties: [] });
+    add(quiet.did, "only");
+    for (let holder = 0; holder < 70; holder++) for (let n = 0; n < 16; n++) add(`did:${holder}`, `${holder}-${n}`);
+    expect(store.forHolder(quiet.did)).toHaveLength(1);
+    expect(Array.from({ length: 70 }, (_, holder) => store.forHolder(`did:${holder}`).length).reduce((a, b) => a + b)).toBe(1023);
   });
 });

@@ -26,11 +26,7 @@ export type MistaiErrorCode =
   | "UPSTREAM_HTTP_ERROR"
   | "UPSTREAM_BAD_RESPONSE"
   | "MODEL_LIST_EMPTY"
-  | "ENDPOINT_NOT_CONFIGURED"
-  | "INVALID_PAIRING_CODE"
-  | "PAIRING_TIMEOUT"
-  | "PAIRING_REJECTED"
-  | "PAIRING_INVALID_DELEGATION";
+  | "ENDPOINT_NOT_CONFIGURED";
 
 const REMOTE_CODES = new Map<string, MistaiErrorCode>([
   ["unsupported_service", "UNSUPPORTED_SERVICE"],

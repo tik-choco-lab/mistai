@@ -118,8 +118,7 @@ export class RoomProviderService {
     if (s.closed) return;
     if (!s.auth.restrictedDiscovery) { s.network.send(peer ?? null, this.hello(id, s)); return; }
     for (const node of peer === undefined ? s.state.peers.map(p => p.nodeId) : [peer]) {
-      // The hello goes out in the peer's session, so judge the DID at its other end.
-      void s.auth.canDiscover(s.network.sessionPeer(node) ?? node).then(allowed => { if (allowed && !s.closed && s.state.peers.some(p => p.nodeId === node)) s.network.send(node, this.hello(id, s)); });
+      void s.auth.canAnnounce(node).then(allowed => { if (allowed && !s.closed && s.state.peers.some(p => p.nodeId === node)) s.network.send(node, this.hello(id, s)); });
     }
   }
   private stop(s: Session) {
@@ -175,7 +174,7 @@ export class RoomProviderService {
     const network = new Network({ createNode: this.consumers.nodeScope, nodeIdStorageKey: this.consumers.nodeIdStorageKey, nodeId: this.consumers.nodeId, peerAuth: peerAuth && {
       ...peerAuth,
       onVerifiedChange: change => { if (change.did) discoverPeer(change.node); peerAuth.onVerifiedChange?.(change); },
-      onCapabilityPresented: (node, cap) => { discoverPeer(node); peerAuth.onCapabilityPresented?.(node, cap); },
+      onGrantPresented: (node, grant) => { discoverPeer(node); peerAuth.onGrantPresented?.(node, grant); },
     }, callbacks: {
       onPeerSecured: discoverPeer,
       onPeerConnected: nodeId => { if (!s.state.peers.some(p => p.nodeId === nodeId)) s.state.peers.push({ nodeId, connectedAt: Date.now(), isConsumer: false }); this.announce(id, s, nodeId); this.notify(); },

@@ -10,9 +10,10 @@ import { ERROR_CODE_UNSUPPORTED_SERVICE, ERROR_CODE_MODEL_NOT_SHARED, ERROR_CODE
 import type { ChatMessage, LlmRequestMsg, ProtocolMessage, ToolCallOptions } from "./protocol.js";
 import { MistaiError, remoteErrorScope } from "./errors.js";
 import { createVoiceInferenceLimiter, type VoiceInferenceLimiter } from "./voice-provider.js";
-import type { Network } from "./node.js";
+import type { GrantAccess, Network } from "./node.js";
 import { isAuthenticatedPeer, senderAccount, senderNode, type AuthenticatedPeer, type MessageSender } from "./session/peer.js";
-import type { CapabilityLimits, CapabilityCheckResult } from "./identity/capability.js";
+import type { GrantLimits } from "./identity/grant.js";
+import { grantAuthority, isGuestGrant } from "./identity/grant-exchange.js";
 import type { OaiResolveContext } from "./tunnel.js";
 
 export type LlmCallFn = (
@@ -57,17 +58,21 @@ export interface ProviderLogOptions {
 }
 
 export interface ProviderAccessRule { subject: string; expiresAt?: number }
-/** AI policy follows mistl's deny, explicit authenticated allow, capability, open order. */
+/** Usage allowed per account. `period` defaults to a day. */
+export type ProviderLimits = Partial<GrantLimits>;
+/** Checked in the order deny, allow, `ai` grant, open mode, as in mistl. */
 export interface ProviderAuthorizationPolicy {
   mode?: "open" | "allowlist";
   allow?: readonly ProviderAccessRule[];
   deny?: readonly ProviderAccessRule[];
-  limits?: CapabilityLimits;
-  overrides?: readonly { subject: string; limits: CapabilityLimits }[];
+  limits?: ProviderLimits;
+  overrides?: readonly { subject: string; limits: ProviderLimits }[];
 }
 /** Unicode code points, or Number.MAX_SAFE_INTEGER when the output is unknown. */
 export type ProviderUsageRecord = (outputChars: number) => void;
-type ValidCapability = Extract<CapabilityCheckResult, { ok: true }>;
+type UsageAccount = { id: string; limits?: ProviderLimits };
+/** Accounts to charge together. With several grants, the first one with allowance left counts. */
+type UsageOptions = UsageAccount[][];
 const forbidden = () => MistaiError.fromRemote("Access denied", "forbidden");
 const limitExceeded = () => MistaiError.fromRemote("Usage limit exceeded", "usage_limit_exceeded");
 
@@ -75,7 +80,7 @@ const limitExceeded = () => MistaiError.fromRemote("Usage limit exceeded", "usag
  * Only AI usage is metered here; max_stored_bytes is an escrow limit. */
 export class ProviderUsageMeter {
   private readonly usage = new Map<string, { requests: number; outputChars: number; expires: number }>();
-  reserve(accounts: readonly { id: string; limits?: CapabilityLimits }[], now = Date.now(), outputMetered = true): ProviderUsageRecord {
+  reserve(accounts: readonly { id: string; limits?: ProviderLimits }[], now = Date.now(), outputMetered = true): ProviderUsageRecord {
     const date = new Date(now);
     const keys = accounts.flatMap(({ id, limits }) => {
       if (!limits || (limits.max_requests === undefined && limits.max_output_chars === undefined)) return [];
@@ -114,9 +119,13 @@ export class ProviderUsageMeter {
   }
 }
 
+const personOf = ({ person, parties }: GrantAccess): readonly string[] => parties.find(([did]) => did === person) ?? [person];
+const AI_REQUEST = { use: "ai", act: "infer", res: "*" } as const;
+
 /**
  * Admits senders by the peer session a message came in. A bare node id is only
  * a claim: it can hit a deny rule or a limit but never an allow rule or a grant.
+ * A `device` grant makes the rules for its issuer apply to the device.
  */
 export class ProviderAuthorizer {
   private readonly pending = new Map<string, Set<object>>();
@@ -129,21 +138,24 @@ export class ProviderAuthorizer {
 
   /** An authenticated peer is also matched by its DID's other node id, so
    * switching between the 64-bit and k1 forms cannot shed a deny rule or a limit. */
-  private subjectMatcher(sender: MessageSender): (subject: string) => boolean {
-    if (!isAuthenticatedPeer(sender)) return subject => subject === senderNode(sender);
-    return subject => subject === sender.node || subject === sender.did || sender.nodeIds.includes(subject);
+  private subjects(sender: MessageSender): readonly string[] {
+    return isAuthenticatedPeer(sender) ? [sender.node, sender.did, ...sender.nodeIds] : [senderNode(sender)];
   }
-  private active(rules: readonly ProviderAccessRule[] | undefined, matches: (subject: string) => boolean): boolean {
-    return rules?.some(rule => matches(rule.subject) && (rule.expiresAt === undefined || rule.expiresAt > Date.now())) ?? false;
+  private active(rules: readonly ProviderAccessRule[] | undefined, subjects: readonly string[]): boolean {
+    return rules?.some(rule => subjects.includes(rule.subject) && (rule.expiresAt === undefined || rule.expiresAt > Date.now())) ?? false;
   }
-  /** For denying only, the DID of a signed hello counts too: a peer without
-   * sessions cannot shed a DID rule, and naming somebody else gains nothing. */
+  /** Also for anybody in a presented grant. For denying only, the DID of a signed hello counts too:
+   * a peer without sessions cannot shed a DID rule, and naming somebody else gains nothing. */
   private denied(policy: ProviderAuthorizationPolicy, sender: MessageSender): boolean {
-    const did = isAuthenticatedPeer(sender) ? undefined : this.network.helloDid(senderNode(sender));
-    return this.active(policy.deny, this.subjectMatcher(sender)) || (did !== undefined && this.active(policy.deny, subject => subject === did));
+    const others = isAuthenticatedPeer(sender) ? this.network.presentedGrants(sender).flatMap(grant => grant.parties.flat())
+      : [this.network.helloDid(senderNode(sender)) ?? []].flat();
+    return this.active(policy.deny, [...this.subjects(sender), ...others]);
   }
   private authenticated(sender: MessageSender): AuthenticatedPeer | undefined {
     return isAuthenticatedPeer(sender) && sender.room === this.network.currentRoomId ? sender : undefined;
+  }
+  private allowed(policy: ProviderAuthorizationPolicy, peer: AuthenticatedPeer | undefined): boolean {
+    return peer !== undefined && this.active(policy.allow, this.subjects(peer)) && !this.network.isRetired(peer.did);
   }
 
   get restrictedDiscovery(): boolean {
@@ -160,10 +172,14 @@ export class ProviderAuthorizer {
     if (policy.mode === undefined || policy.mode === "open") return true;
     const peer = this.authenticated(sender);
     if (!peer) return false;
-    return this.active(policy.allow, this.subjectMatcher(peer)) ||
-      this.network.presentedCapabilities(peer).some(cap => cap.svc === "ai" && cap.act.includes("infer") && cap.res === "*");
+    return this.allowed(policy, peer) || this.network.presentedGrants(peer).some(({ links, parties }) => {
+      if (links[0].use !== "ai") return false;
+      const authority = grantAuthority(links);
+      return isGuestGrant(links) ? this.network.trustedRoots.includes(authority) : this.active(policy.allow, parties.find(([did]) => did === authority) ?? []);
+    });
   }
-  private async access(sender: MessageSender): Promise<{ policy: ProviderAuthorizationPolicy; peer?: AuthenticatedPeer; cap?: ValidCapability }> {
+  /** Admits or throws, and says what to charge. */
+  private async access(sender: MessageSender): Promise<UsageOptions> {
     if (this.closed || this.network.currentRoomId === null) throw forbidden();
     let policy = this.policy() ?? {};
     const node = senderNode(sender), peer = this.authenticated(sender);
@@ -171,37 +187,62 @@ export class ProviderAuthorizer {
     const attempt = {};
     outstanding.add(attempt);
     this.pending.set(node, outstanding);
-    const allowed = () => peer !== undefined && this.active(policy.allow, this.subjectMatcher(peer));
     try {
       if (this.denied(policy, sender)) throw forbidden();
-      if (allowed()) return { policy, peer };
-      const cap = peer ? await this.network.checkPeerCapability(peer, { svc: "ai", act: "infer", res: "*" }) : undefined;
+      if (this.allowed(policy, peer)) return [this.accounts(policy, sender)];
+      const grants = peer ? await this.network.peerGrants(peer, AI_REQUEST) : [];
       if (this.closed || this.pending.get(node) !== outstanding || this.network.currentRoomId === null) throw forbidden();
       // A host may have edited policy (or simply re-rendered with equivalent
       // options) while the signature check was pending. Use the latest rules.
       policy = this.policy() ?? {};
       if (this.denied(policy, sender)) throw forbidden();
-      if (allowed()) return { policy, peer };
-      if (cap?.ok) return { policy, peer, cap };
+      if (this.allowed(policy, peer)) return [this.accounts(policy, sender)];
+      // What was presented may have changed meanwhile, so go by what was checked.
+      if (this.active(policy.deny, grants.flatMap(({ parties }) => parties.flat()))) throw forbidden();
+      const devices = grants.filter(({ links }) => !isGuestGrant(links));
+      const allowed = devices.filter(grant => this.active(policy.allow, personOf(grant)));
+      if (allowed.length) return allowed.map(grant => [...this.accounts(policy, sender, personOf(grant)), ...this.grantAccounts(grant)]);
+      const named = devices.map(personOf).find(subjects => this.override(policy, subjects));
+      const guests = grants.filter(({ links }) => isGuestGrant(links));
+      // The guest may be a person whose device this is.
+      if (guests.length) return guests.map(grant => [...this.accounts(policy, sender, grant.person === grant.holder ? named : personOf(grant)), ...this.grantAccounts(grant)]);
       if (policy.mode !== undefined && policy.mode !== "open") throw forbidden();
-      return { policy, peer };
+      return [this.accounts(policy, sender, named)];
     } finally {
       outstanding.delete(attempt);
       if (outstanding.size === 0 && this.pending.get(node) === outstanding) this.pending.delete(node);
     }
   }
-  /** For a message pass its sender; to announce to a node, Network.sessionPeer(). */
+  private override(policy: ProviderAuthorizationPolicy, subjects: readonly string[]): ProviderLimits | undefined {
+    return policy.overrides?.find(rule => subjects.includes(rule.subject))?.limits;
+  }
+  /** The devices of a person named in the policy share that person's account. A rule for the
+   * device itself still holds, so that presenting a grant cannot shed it, and so does the
+   * general limit unless the policy sets another one for the person. */
+  private accounts(policy: ProviderAuthorizationPolicy, sender: MessageSender, person?: readonly string[]): UsageAccount[] {
+    const forPerson = person && this.override(policy, person);
+    const own = { id: senderAccount(sender), limits: this.override(policy, this.subjects(sender)) ?? (forPerson ? undefined : policy.limits) };
+    return person ? [{ id: `node:${person[1] ?? person[0]}`, limits: forPerson ?? policy.limits }, own] : [own];
+  }
+  private grantAccounts({ links }: GrantAccess): UsageAccount[] {
+    return links.filter(link => link.lim).map(link => ({ id: `grant:${link.iss}/${link.id}`, limits: link.lim }));
+  }
+  /** Whether to announce to a node. Judges the DID at the other end only if the hello goes out in its `ai` session. */
+  async canAnnounce(node: string): Promise<boolean> {
+    return this.canDiscover(this.network.usesSessions(node) ? this.network.sessionPeer(node) ?? node : node);
+  }
+  /** For the sender of a message. */
   async canDiscover(sender: MessageSender): Promise<boolean> {
     try { await this.access(sender); return true; } catch { return false; }
   }
   async authorize(sender: MessageSender, outputMetered = true): Promise<ProviderUsageRecord> {
-    const { policy, peer, cap } = await this.access(sender);
-    if (this.closed || this.network.currentRoomId === null ||
-        (cap && (cap.cap.exp <= Date.now() || !peer || !this.network.presentedCapabilities(peer).some(c => c.id === cap.cap.id && c.fromId === cap.cap.fromId)))) throw forbidden();
-    const matches = this.subjectMatcher(sender);
-    const limits = policy.overrides?.find(rule => matches(rule.subject))?.limits ?? policy.limits;
-    return this.usage.reserve([{ id: senderAccount(sender), limits },
-      ...(cap ? [{ id: `cap:${cap.cap.id}`, limits: cap.limits }] : [])], Date.now(), outputMetered);
+    const options = await this.access(sender);
+    if (this.closed || this.network.currentRoomId === null) throw forbidden();
+    let refused: unknown;
+    for (const accounts of options) {
+      try { return this.usage.reserve(accounts, Date.now(), outputMetered); } catch (error) { refused = error; }
+    }
+    throw refused;
   }
   /** System One has no generated-text accounting contract; retain its existing
    * fail-closed admission under output quotas. The tunnel meters other families. */

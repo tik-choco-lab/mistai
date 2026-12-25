@@ -14,7 +14,8 @@ import { createDidHello, verifyDidHello } from "../identity/peer-auth.js";
 import { isAuthenticatedPeer, type MessageSender } from "../session/peer.js";
 import { isSessionFrame } from "../session/links.js";
 import { SessionPeer } from "./session-peer.js";
-import { issueCapability, encodeCapabilityPresent, encodeCapabilityDeliver, verifyCapabilityRevoke } from "../identity/capability.js";
+import { encodeGrant, issueGrant, type GrantIssuerState, type GrantV1 } from "../identity/grant.js";
+import { encodeGrantMessage } from "../identity/grant-exchange.js";
 
 describe("Network", () => {
   it("exposes the injected nodeId and current room", async () => {
@@ -126,7 +127,8 @@ describe("Network", () => {
 
 describe("Network DID transport", () => {
   const decodeRaw = (payload: Uint8Array) => JSON.parse(new TextDecoder().decode(payload));
-  const isRevoke = (sent: { payload: Uint8Array }) => !isSessionFrame(sent.payload) && decodeRaw(sent.payload).t === "mistl-cap-revoke-v1";
+  const grantText = (grant: GrantV1) => new TextDecoder().decode(encodeGrant(grant));
+  const grantMessage = (...grants: GrantV1[]) => encodeGrantMessage(grants.map(grantText));
 
   it("derives the node id before transport creation and sends the initial signed hello", async () => {
     const identity = await createDidIdentity();
@@ -158,36 +160,36 @@ describe("Network DID transport", () => {
   it("consumes authentication messages and preserves ordered legacy protocol callbacks", async () => {
     const [provider, holder] = await Promise.all([createDidIdentity(), createDidIdentity()]);
     const holderNode = await nodeIdForDid(holder.did);
-    const now = Date.now();
-    const cap = await issueCapability({ identity: provider, aud: holder.did, nbf: now, exp: now + 60_000 });
+    const grant = await issueGrant(provider, { aud: holder.did, rel: "guest", use: "ai", act: ["infer"] });
     const onVerifiedChange = vi.fn();
-    const onCapabilityPresented = vi.fn();
+    const onGrantPresented = vi.fn();
     let network!: Network;
     const observed: unknown[] = [];
     let sender!: MessageSender;
     const onMessage = vi.fn((_peer: string, _msg: unknown, from: MessageSender) => {
       sender = from;
-      observed.push({ did: isAuthenticatedPeer(from) && from.did, grants: network.presentedCapabilities(from) });
+      observed.push({ did: isAuthenticatedPeer(from) && from.did, grants: network.presentedGrants(from).map(({ raw }) => raw) });
     });
     const node = new FakeMistNode(await nodeIdForDid(provider.did));
-    network = new Network({ createNode: () => node, peerAuth: { identity: provider, onVerifiedChange, onCapabilityPresented }, callbacks: { onMessage } });
+    network = new Network({ createNode: () => node, peerAuth: { identity: provider, onVerifiedChange, onGrantPresented }, callbacks: { onMessage } });
     try {
       await network.join("room");
       const peer = await SessionPeer.create(holder, node);
       await peer.hello();
       await Promise.all([peer.open("ai"), peer.open("capability")]);
-      await peer.send("capability", encodeCapabilityPresent(cap));
+      await peer.send("capability", grantMessage(grant));
       await peer.send("ai", { v: 1, type: "consumer_hello" });
       await vi.waitFor(() => expect(onMessage).toHaveBeenCalledTimes(1));
-      expect(observed).toEqual([{ did: holder.did, grants: [cap] }]);
+      expect(observed).toEqual([{ did: holder.did, grants: [grantText(grant)] }]);
       expect(onVerifiedChange).toHaveBeenCalledWith(expect.objectContaining({ node: holderNode, did: holder.did, reason: "verified" }));
-      expect(onCapabilityPresented).toHaveBeenCalledWith(holderNode, cap);
+      expect(onGrantPresented).toHaveBeenCalledWith(holderNode, grant);
       expect(network.verifiedDid(holderNode)).toBe(holder.did);
-      expect(await network.checkPeerCapability(sender, { svc: "ai", act: "infer", res: "*" })).toMatchObject({ ok: true });
-      expect(await network.checkPeerCapability(holderNode, { svc: "ai", act: "infer", res: "*" })).toBeUndefined();
+      expect(await network.peerGrants(sender, { use: "ai", act: "infer", res: "*" })).toMatchObject([{ person: holder.did, authority: provider.did }]);
+      expect(await network.peerGrants(sender, { use: "escrow", act: "read", res: "*" })).toEqual([]);
+      expect(await network.peerGrants(holderNode, { use: "ai", act: "infer", res: "*" })).toEqual([]);
       node.emit(EVENT_PEER_DISCONNECTED, holderNode, null, "room");
       expect(network.verifiedDid(holderNode)).toBeUndefined();
-      expect(network.presentedCapabilities(holderNode)).toEqual([]);
+      expect(network.presentedGrants(holderNode)).toEqual([]);
       expect(onVerifiedChange).toHaveBeenLastCalledWith(expect.objectContaining({ reason: "disconnected", did: undefined }));
     } finally { network.destroy(); }
   });
@@ -196,50 +198,54 @@ describe("Network DID transport", () => {
     const [issuer, holder] = await Promise.all([createDidIdentity(), createDidIdentity()]);
     const issuerNode = await nodeIdForDid(issuer.did);
     const node = new FakeMistNode(await nodeIdForDid(holder.did));
-    const now = Date.now();
-    const cap = await issueCapability({ identity: issuer, aud: holder.did, nbf: now, exp: now + 60_000 });
-    const onCapabilityDelivered = vi.fn();
-    const onCapabilitySent = vi.fn();
-    const network = new Network({ createNode: () => node, peerAuth: { identity: holder, onCapabilityDelivered, onCapabilitySent } });
+    const grant = await issueGrant(issuer, { aud: holder.did, rel: "guest", use: "ai", act: ["infer"] });
+    const onGrantDelivered = vi.fn();
+    const onGrantsSent = vi.fn();
+    const network = new Network({ createNode: () => node, peerAuth: { identity: holder, onGrantDelivered, onGrantsSent } });
     try {
       await network.join("room");
       const peer = await SessionPeer.create(issuer, node);
       await peer.hello();
       // Plain text proves nothing about the sender.
-      node.emit(EVENT_RAW, issuerNode, encodeCapabilityDeliver(cap), "room");
+      node.emit(EVENT_RAW, issuerNode, grantMessage(grant), "room");
       await vi.waitFor(() => expect(network.helloDid(issuerNode)).toBe(issuer.did));
       await peer.open("capability");
-      expect(network.heldCapabilities).toEqual([]);
-      await peer.send("capability", encodeCapabilityDeliver(cap));
-      await vi.waitFor(() => expect(onCapabilitySent).toHaveBeenCalledWith(issuerNode, cap));
-      expect(onCapabilityDelivered).toHaveBeenCalledWith(cap);
-      expect(network.heldCapabilities).toEqual([cap]);
-      await vi.waitFor(() => expect(peer.messages("capability")).toEqual([{ t: "mistl-cap-present-v1", cap }]));
+      expect(network.heldGrants).toEqual([]);
+      await peer.send("capability", grantMessage(grant));
+      await vi.waitFor(() => expect(onGrantsSent).toHaveBeenCalledWith(issuerNode, [grant]));
+      expect(onGrantDelivered).toHaveBeenCalledWith(grant);
+      expect(network.heldGrants).toEqual([grant]);
+      await vi.waitFor(() => expect(peer.messages("capability")).toEqual([{ t: "mist-auth", v: 1, type: "grant", grants: [grantText(grant)] }]));
       expect(node.sent.every(s => isSessionFrame(s.payload) || decodeRaw(s.payload).t === "mistl-did-hello-v1")).toBe(true);
     } finally { network.destroy(); }
   });
 
-  it("revokes a locally issued grant immediately and broadcasts the signed revocation", async () => {
-    const [issuer, holder] = await Promise.all([createDidIdentity(), createDidIdentity()]);
-    const issuerNode = await nodeIdForDid(issuer.did);
-    const holderNode = await nodeIdForDid(holder.did);
-    const node = new FakeMistNode(issuerNode);
-    const now = Date.now();
-    const cap = await issueCapability({ identity: issuer, aud: holder.did, nbf: now, exp: now + 60_000 });
-    const network = new Network({ createNode: () => node, peerAuth: { identity: issuer } });
+  it("refuses a grant that was revoked here or by its issuer, and everything passed on from it", async () => {
+    const [issuer, holder, friend] = await Promise.all([createDidIdentity(), createDidIdentity(), createDidIdentity()]);
+    const node = new FakeMistNode(await nodeIdForDid(issuer.did));
+    const par = await issueGrant(issuer, { aud: holder.did, rel: "guest", use: "ai", act: ["infer"] });
+    const grant = await issueGrant(holder, { aud: friend.did, rel: "guest", use: "ai", act: ["infer"], par });
+    let local = false, state: GrantIssuerState | undefined;
+    const network = new Network({ createNode: () => node, peerAuth: {
+      identity: issuer, isRevoked: ({ id }) => local && id === par.id, state: did => did === issuer.did ? state : undefined,
+    } });
     try {
-      expect(await network.addIssuedCapability(cap)).toBe(true);
       await network.join("room");
-      await (await SessionPeer.create(holder, node)).send("capability", encodeCapabilityPresent(cap));
-      await vi.waitFor(() => expect(network.presentedCapabilities(holderNode)).toEqual([cap]));
-      expect(network.revokeCapability(cap.id)).toBe(true);
-      expect(network.presentedCapabilities(holderNode)).toEqual([]);
-      expect(network.issuedCapabilities).toEqual([{ cap, revoked: true }]);
-      await vi.waitFor(() => expect(node.sent.some(isRevoke)).toBe(true));
-      const revoke = node.sent.find(isRevoke)!;
-      expect(await verifyCapabilityRevoke(revoke.payload, {
-        now: Date.now(), peerDid: issuer.did, fromNode: issuerNode, trustedIssuers: [issuer.did],
-      })).toMatchObject({ ids: [cap.id] });
+      const peer = await SessionPeer.create(friend, node);
+      await peer.send("capability", grantMessage(grant));
+      await vi.waitFor(() => expect(network.presentedGrants(peer.node)).toHaveLength(1));
+      const people = async () => (await network.peerGrants(network.sessionPeer(peer.node)!, { use: "ai", act: "infer", res: "*" })).map(({ person }) => person);
+      expect(await people()).toEqual([friend.did]);
+      local = true;
+      expect(await people()).toEqual([]);
+      local = false;
+      const known = { records: [], conflict: false, revokedDevices: new Map(), revokedGrants: new Map(), retiredAt: null };
+      state = { ...known, revokedGrants: new Map([[par.id, Date.now()]]) };
+      expect(await people()).toEqual([]);
+      state = { ...known, retiredAt: Date.now() };
+      expect(await people()).toEqual([]);
+      state = known;
+      expect(await people()).toEqual([friend.did]);
     } finally { network.destroy(); }
   });
 

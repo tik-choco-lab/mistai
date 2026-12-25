@@ -531,10 +531,10 @@ export class ConsumerClient {
             if (change.did && change.room === roomId) secured(change.node);
             auth.onVerifiedChange?.(change);
           },
-          onCapabilitySent: (peer, cap) => {
+          onGrantsSent: (peer, grants) => {
             // Present has no acknowledgement. Re-discover, not re-run inference.
             discover(peer, true);
-            auth.onCapabilitySent?.(peer, cap);
+            auth.onGrantsSent?.(peer, grants);
           },
         },
         callbacks: {

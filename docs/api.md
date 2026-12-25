@@ -9,7 +9,7 @@ TypeScript entry points. See [README](../README.md) for usage and migration note
 | `@tik-choco/mistai/preact` | Settings, pickers, room/config/catalog hooks, status and log components |
 | `@tik-choco/mistai/dom` | Imperative settings UI for DOM, React, Vue and other non-Preact hosts |
 | `@tik-choco/mistai/llm-config` | Shared v1 configuration, injectable storage, resolution, CRUD and migration |
-| `@tik-choco/mistai/identity` | DID keys, peer authentication, signed capabilities, delegation chains, storage and pairing |
+| `@tik-choco/mistai/identity` | DID keys, peer authentication, signed messages and grants |
 | `@tik-choco/mistai/service-api` | Server-side mistl HTTP management and usage client |
 | `@tik-choco/mistai/ui.css` | Settings and status styles, theme/motion tokens |
 
@@ -478,7 +478,7 @@ Transport-independent helpers for custom integrations include
 `buildOaiContentPath`, `downloadOai3d`, `downloadOaiMedia`, `createOaiStreamReceiver`
 and `encodeOaiStream`. Normal and streaming chunks have distinct encoding rules.
 
-### Peer identity and capabilities
+### Peer identity and grants
 
 `NetworkOptions.peerAuth?: PeerAuthOptions`, `ConsumerClientOptions.peerAuth`
 and `OaiTunnelClientOptions.peerAuth` enable mistl DID peer authentication and
@@ -531,31 +531,49 @@ keep working, and allowlists refuse everybody.
 | `sessionPeer(peerId)` | The `AuthenticatedPeer` of the current session with this node, if any |
 | `verifiedDid(peerId)`, `verifiedNodeIds(peerId)` | DID and node IDs of that session |
 | `helloDid(peerId)` | DID of the last signed hello. For display and discovery only |
-| `usesSessions(peerId)` | Whether plain messages that state this node are refused |
+| `usesSessions(peerId, purpose?)` | Whether this node uses sessions for the purpose (default `ai`). Plain messages that state it are then refused |
 | `onPeerSecured(peerId)` | Callback: the first session came up. Discard what this node ID announced before and ask again |
 | `onSendFailed(peerId, error)` | Callback: messages were given up because no session came up |
 
 `onVerifiedChange` reports hellos, so it must not decide access either.
-`peerAuth.capabilities` supplies
-held signed grants; callbacks include `onVerifiedChange`, `onReject`,
-`onCapabilityDelivered`, `onCapabilityPresented`, `onCapabilitySent`,
-`onCapabilityRevoked` and `onError`. `onCapabilitySent` is not a remote ACK.
-`trustedIssuers` can be specified globally or per service. Network methods
-`addCapability`, `heldCapabilities`, `addIssuedCapability`, `issuedCapabilities`,
-`deliverCapability`, `revokeCapability`, `presentedCapabilities` and
-`checkPeerCapability` support host policy integration. The last two take the
-`sender`; for a bare node ID they find nothing.
 
-The `/identity` subpath contains the full signing and capability toolkit
-(`createDidHello`, `verifyDidHello`, `issueCapability`, `checkCapability`,
-`verifyCapability`, `CapabilityPresenter`, etc.). Signed mistl capabilities
-are distinct from the existing same-person `DelegationV1` format. Authenticated
-identity and a valid capability are not by themselves a complete provider
-authorization or billing system. `ProviderAuthorizer` implements AI policy
-checks with deny, verified allow, valid capability, then open/allowlist mode;
-`ProviderAuthorizationPolicy` accepts `allow` / `deny` rules (`subject`,
-optional `expiresAt` in Unix ms), default `limits` and per-subject `overrides`.
-A `subject` is a DID or node ID. `allow` rules, `overrides` and capabilities apply
+#### Grants
+
+A [grant](identity.md#grants) is a signed permission for one purpose. `Network` presents the ones it holds to the peers that
+need them, and keeps what its peers present.
+
+| `peerAuth` option | Meaning |
+|---|---|
+| `grants` | Grants we hold |
+| `trustedIssuers` | DIDs besides our own whose `guest` grants count |
+| `isRevoked(grant)` | Refuses a grant, and what was passed on from it, on this node |
+| `state(issuer)` | What the issuer's state records say, for example from mistseed's `StateStore` |
+| `onGrantDelivered(grant)` | A peer issued a grant to us. Save it, and call `addGrant` to present it again next time |
+| `onGrantPresented(peerId, grant)`, `onGrantsSent(peerId, grants)` | For display and discovery. The peer does not confirm what was sent |
+
+**Without `state`, a grant that a trusted issuer revoked stays valid until it expires**, at most 14 days. Your own
+grants can be withdrawn at once with `isRevoked`.
+
+`addGrant`, `removeGrant`, `heldGrants` and `deliverGrant(peerId, grant)` manage grants. `presentedGrants(sender)` lists what a
+peer presented, and `peerGrants(sender, { use, act, res })` returns what is valid for one request now. A result without a `guest`
+link only tells who `person` is. Check that DID against your own rules.
+
+A grant that a peer delivers unasked is held automatically only when it is a `guest` permission from its own issuer for
+itself, or a renewal of one already held — presenting a grant ties this node to its issuer, so a `device` grant from a
+stranger (which anyone can sign, naming this device as theirs) is reported through `onGrantDelivered` but not kept. Pass
+such a grant to `addGrant` only once you have paired with that person.
+
+`ProviderAuthorizer` checks AI requests in this order: deny rules, allow rules, grants for `ai`, then the mode.
+`ProviderAuthorizationPolicy` takes `allow` / `deny` rules (`subject`, optional `expiresAt` in Unix ms), default `limits`
+and `overrides` for single subjects.
+
+- With a `device` grant, `allow` rules and `overrides` for the person also hold for the device. The person's devices then share
+  one quota. An override for the device itself still holds.
+- A `guest` grant admits its holder if the authority is this provider or one of `trustedIssuers`. Every `lim` in the chain is
+  charged, besides the holder's own limits.
+- A `deny` rule for anybody named in a presented grant refuses the peer.
+
+A `subject` is a DID or node ID. `allow` rules, `overrides` and grants apply
 only to an authenticated sender; there a node ID rule matches both the 64-bit and
 the `k1` ID of the DID, and both share one usage quota. `deny` rules also apply to
 the node ID an unauthenticated sender states. In `useNetworkProvider`, a custom
@@ -563,13 +581,63 @@ the node ID an unauthenticated sender states. In `useNetworkProvider`, a custom
 `RoomProviderService` and `useNetworkProvider` accept `authorizationPolicy`
 and an optional host-owned `ProviderUsageMeter`. The meter is in-memory and
 reserves request counts and records output characters when the host supplies
-them; peer and capability limits are independent, with UTC day/month/total
+them; peer and grant limits are independent, with UTC day/month/total
 periods. This is not a durable usage ledger or an escrow implementation;
 applications with custom providers must apply authorization and metering
-at admission. Capability state is in-memory unless the host restores it.
+at admission.
 Legacy peers can still exchange AI messages where the provider's policy allows
 anonymous access. See the
-[peer-auth wire format](protocol.md#did-peer-authentication-and-capabilities).
+[peer-auth wire format](protocol.md#did-peer-authentication-and-grants).
+
+#### Sessions for chat and profiles
+
+An app can use the same sessions for its own messages. Name what it handles in `peerAuth.purposes` (default `ai` and
+`capability`). All stacks on a shared node share their sessions, and the hello announces the purposes of all of them.
+
+```ts
+const network = new Network({
+  createNode,
+  peerAuth: { identity, purposes: ['chat', 'profile', 'capability'] },
+  callbacks: {
+    onSession: (purpose, peer) => { /* peer.did is proven for this purpose */ },
+    onSessionMessage: (purpose, peer, data) => { /* data: Uint8Array */ },
+  },
+})
+await network.join(roomId)
+await network.sendInSession(peerId, 'chat', new TextEncoder().encode('hi'))
+```
+
+| Member | Meaning |
+|---|---|
+| `openSession(peerId, purpose)` | Resolves to the `AuthenticatedPeer`. Rejects after 9 seconds if the peer does not answer; treat it as unverified |
+| `sendInSession(peerId, purpose, data)` | Sends only in a session, never in plain text |
+| `peerSessions(peerId)` | `{ did(purpose) }`, which fits the `sessions` argument of `createPeer` in `@tik-choco/mistseed/auth` |
+
+A session proves the DID for its own purpose only, so do not act on a `chat` message as if it came in `profile`. Drop
+plain messages of a purpose from a node when `usesSessions(node, purpose)` is true. In `capability` sessions `Network` handles
+the grants; `onSessionMessage` gets every message, so that a library that keeps state records can read the rest.
+
+##### `roomSessions()` for `@tik-choco/mistseed/auth`
+
+`network.roomSessions()` returns the sessions of the current room (or the next one, if you call it before `join`) in the
+shape `createAuthRoom` of `@tik-choco/mistseed/auth` takes as its `sessions`. It is bound to one room: it keeps working
+if the `Network` leaves and rejoins the same room, but reports nothing for a different one. Needs `peerAuth`.
+
+```ts
+const sessions = network.roomSessions()
+createAuthRoom({ room, self: identity.did, sessions, state, allow, trustedRoots })
+await network.join(room)
+```
+
+| Member | Meaning |
+|---|---|
+| `subscribe(listener)` | `joined`, `left`, `established(session)`, `message(session, data)`. A new listener is told who is here and which sessions exist right now; what peers sent earlier is lost |
+| `did(node, purpose)` | The DID proven in the current session with `node` for exactly `purpose` |
+| `open(node, purpose)` | Sets a session up unless there is one; rejects when the peer does not answer |
+| `send(node, purpose, data)` | Sends in the session, never in plain text; failures go to `peerAuth.onError` |
+
+`joined` fires for a peer whose hello announces a purpose this stack uses, and when a session comes up. A `RoomSession`
+is `{ node, purpose, did }`; `ai` goes to `callbacks.onMessage` instead of `message`.
 
 ### Errors and compatibility
 
@@ -905,16 +973,16 @@ with `status`, `code` and `message` for unsuccessful HTTP responses.
 | `revokeCapability(id)` | DELETE /caps/{id} |
 
 Services are `ai` or `escrow`. Response types retain mistl's snake_case
-fields and RFC3339 date strings; capability validity times are Unix
+fields and RFC3339 date strings; the times in grants are Unix
 milliseconds. Integer counters and cursors use JS safe integers, not
 the full Rust u64 range; unsafe integers are rejected rather than rounded.
 JSON bodies are limited to 64 KiB (UTF-8), and TTLs are mutually exclusive
-with `expires_at` (60 seconds to 10 years; capabilities at most 366 days).
+with `expires_at` (60 seconds to 10 years; `/caps` at most 14 days, `tunnel` 24 hours).
 Token creation returns the secret only once; the token management endpoints
 are restricted to infer-only credentials.
 Grant subjects may be a DID or node ID; path segments are percent-encoded
 by the client. Usage-event cursors default to `after: 0` and `limit: 100`
-(1–1000). A capability issue request requires `aud`, `service`, `actions`;
+(1–1000). `/caps` manages [grants](identity.md#grants); issuing one requires `aud`, `service`, `actions`;
 resource defaults to `*`, validity defaults to seven days on the server.
 HTTP errors include 400 `invalid_request`, 401 `unauthorized`,
 403 `scope_required`, 404 `not_found`, 405 `method_not_allowed`,

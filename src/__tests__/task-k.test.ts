@@ -6,8 +6,8 @@ import { createSharedNodeScope } from '../shared-node.js';
 import { createMemoryLlmConfigStore, createProvider, createRoomProvider, emptyLlmConfig, patchProvider } from '../llm-config.js';
 import { createDidIdentity } from '../identity/didKey.js';
 import { nodeIdForDid } from '../identity/mistl-sign.js';
-import { createDidHello } from '../identity/peer-auth.js';
-import { encodeCapabilityPresent, issueCapability } from '../identity/capability.js';
+import { encodeGrant, issueGrant } from '../identity/grant.js';
+import { encodeGrantMessage } from '../identity/grant-exchange.js';
 import { EVENT_PEER_DISCONNECTED, EVENT_RAW } from '../node.js';
 import { encode, type ProtocolMessage } from '../protocol.js';
 import { OaiTunnelClient } from '../tunnel.js';
@@ -117,26 +117,24 @@ describe('Task K public integration', () => {
     } finally { rooms.disconnectRoom('team'); }
   });
 
-  it('uses DID identity in non-local room scopes and rediscovers after presenting held capability', async () => {
+  it('uses DID identity in non-local room scopes and rediscovers after presenting a held grant', async () => {
     const [holder, issuer] = await Promise.all([createDidIdentity(), createDidIdentity()]);
     const [holderNode, issuerNode] = await Promise.all([nodeIdForDid(holder.did), nodeIdForDid(issuer.did)]);
-    const now = Date.now();
-    const cap = await issueCapability({ identity: issuer, aud: holder.did, nbf: now, exp: now + 60_000 });
-    const node = new FakeMistNode(holderNode), createNode = vi.fn(() => node), onCapabilitySent = vi.fn();
-    const rooms = createRoomConsumers(createSharedNodeScope(createNode), { store: createMemoryLlmConfigStore(emptyLlmConfig()), peerAuth: { identity: holder, capabilities: [cap], onCapabilitySent } });
+    const grant = await issueGrant(issuer, { aud: holder.did, rel: 'guest', use: 'ai', act: ['infer'] });
+    const node = new FakeMistNode(holderNode), createNode = vi.fn(() => node), onGrantsSent = vi.fn();
+    const rooms = createRoomConsumers(createSharedNodeScope(createNode), { store: createMemoryLlmConfigStore(emptyLlmConfig()), peerAuth: { identity: holder, grants: [grant], onGrantsSent } });
     try {
       expect(rooms.nodeId).toBeUndefined();
       await rooms.roomConsumer('team').connect('team');
       expect(createNode).toHaveBeenCalledWith(holderNode);
       expect(rooms.nodeId).toBe(holderNode);
-      const hello = await createDidHello({ identity: issuer, room: 'team', node: issuerNode, re: false, now });
-      node.emit(EVENT_RAW, issuerNode, JSON.stringify(hello), 'team');
-      await vi.waitFor(() => expect(onCapabilitySent).toHaveBeenCalledWith(issuerNode, cap));
+      const peer = await SessionPeer.create(issuer, node, 'team');
+      await peer.hello();
+      await vi.waitFor(() => expect(onGrantsSent).toHaveBeenCalledWith(issuerNode, [grant]));
       await vi.waitFor(() => {
-        const sent = node.sent.filter(s => s.toId === issuerNode).map(s => JSON.parse(decoder.decode(s.payload)));
-        const present = sent.findIndex(s => s.t === 'mistl-cap-present-v1');
+        const present = peer.received.findIndex(({ purpose }) => purpose === 'capability');
         expect(present).toBeGreaterThanOrEqual(0);
-        expect(sent.slice(present + 1)).toContainEqual({ v: 1, type: 'consumer_hello' });
+        expect(peer.received.slice(present + 1)).toContainEqual({ purpose: 'ai', message: { v: 1, type: 'consumer_hello' } });
       });
     } finally { rooms.disconnectRoom('team'); }
   });
@@ -180,12 +178,11 @@ describe('Task K public integration', () => {
     expect(rooms.roomConsumer('team').status).toEqual({ phase: 'idle' });
   });
 
-  it('enforces a verified capability and separate peer/cap quotas across chat and OAI', async () => {
+  it('enforces a verified grant and separate peer/grant quotas across chat and OAI', async () => {
     const { config, roomProvide } = configForRoom();
     const [provider, holder] = await Promise.all([createDidIdentity(), createDidIdentity()]);
     const [providerNode, holderNode] = await Promise.all([nodeIdForDid(provider.did), nodeIdForDid(holder.did)]);
-    const now = Date.now();
-    const cap = await issueCapability({ identity: provider, aud: holder.did, nbf: now, exp: now + 60_000, lim: { period: 'total', max_requests: 1 } });
+    const grant = await issueGrant(provider, { aud: holder.did, rel: 'guest', use: 'ai', act: ['infer'], lim: { period: 'total', max_requests: 1 } });
     const node = new FakeMistNode(providerNode), consumers = createRoomConsumers(createSharedNodeScope(() => node), { peerAuth: { identity: provider } });
     const fetchFn = vi.fn(async () => json({ choices: [{ message: { content: 'ok' } }] }));
     vi.stubGlobal('fetch', fetchFn);
@@ -206,7 +203,7 @@ describe('Task K public integration', () => {
       const answer = (id: string) => peer.messages().filter(msg => msg.id === id).at(-1);
       await peer.hello();
       await Promise.all([peer.open('ai'), peer.open('capability')]);
-      await peer.send('capability', encodeCapabilityPresent(cap));
+      await peer.send('capability', encodeGrantMessage([decoder.decode(encodeGrant(grant))]));
       await peer.send('ai', { v: 1, type: 'consumer_hello' });
       await vi.waitFor(() => expect(peer.messages().some(msg => msg.type === 'provider_hello')).toBe(true));
       // Somebody else states the holder's node id.
@@ -224,7 +221,7 @@ describe('Task K public integration', () => {
     } finally { manager.destroy(); }
   });
 
-  it('atomically reserves peer and capability limits and resets UTC periods', () => {
+  it('atomically reserves peer and grant limits and resets UTC periods', () => {
     const meter = new ProviderUsageMeter();
     const now = Date.UTC(2026, 10, 29);
     const peer = { id: 'node:p', limits: { max_requests: 2, max_output_chars: 2 } };
