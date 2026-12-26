@@ -30,6 +30,17 @@ repeat them.
 - **peer-auth**: the `mistl-did-hello-v1` handshake. A hello finds and displays peers. It never decides access.
 - **grant**: Grant v1 (`mist-grant`), described below.
 
+## Peer authentication verification (T08)
+
+**Verified in unit tests.** With an in-memory transport, `src/__tests__/peer-session.test.ts`
+confirms that a provider accepts requests from an authenticated, allowlisted DID and denies
+access based on a node ID alone. A request received before authentication remains unverified
+even if a session starts while the request is pending.
+
+**Unverified in real browsers.** The T08 end-to-end test was deferred and has not passed.
+Independent verification did not pass, and no rerun is planned. The same access decisions
+remain unverified over both direct and relayed browser connections.
+
 ## Grants
 
 A grant is a signed permission for one purpose (`use`), with actions, a resource and an expiry. The format and
