@@ -337,6 +337,13 @@ and upstream availability depend on the host's transport and endpoints.
 
 ### Releasing (maintainers)
 
+**Grant v1 beta release requirements**
+
+- Before publishing mistai `0.12.0-beta.1`, verify that a mistl beta with Grant v1 support is available.
+- Publish this beta only under the npm tag `next`. Leave `latest` unchanged.
+- Confirm any stable release separately.
+- To migrate, pair every previously paired device again.
+
 On a clean, synchronized `main`, run `just check` and then:
 
 ```sh
