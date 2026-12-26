@@ -6,8 +6,9 @@
 // interoperate with. Do not "fix" anything here independently of that
 // original without noting the divergence.
 //
-// Divergence: did:keys whose public key is a small-order point or a
-// non-canonical encoding are rejected (see isWeakEd25519PublicKey).
+// Divergences: did:keys whose public key is a small-order point or a
+// non-canonical encoding are rejected (see isWeakEd25519PublicKey), and a
+// record without createdAt gets a fixed old date (see UNKNOWN_CREATED_AT).
 //
 // Unlike tc-storage's original, this file does NOT read/write localStorage
 // (loadStoredDidIdentity/ensureDidIdentity) — that's ./store.ts's job here,
@@ -30,6 +31,8 @@ const ed25519Algorithm = { name: "Ed25519" };
 const ed25519PublicKeyMulticodec = new Uint8Array([0xed, 0x01]);
 const base58Alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const encoder = new TextEncoder();
+/** For records without `createdAt`. Apps save the parsed value again, so the current time would make an old key look new. */
+const UNKNOWN_CREATED_AT = new Date(0).toISOString();
 
 /** Concatenates byte arrays without relying on any DOM/Node-specific Blob API. */
 function concatBytes(...parts: Uint8Array[]): Uint8Array {
@@ -73,7 +76,7 @@ export function parseStoredDidIdentity(raw: string | null | undefined): DidIdent
         keyType: parsed.keyType,
         publicKeyMultibase: parsed.publicKeyMultibase,
         privateKeyPkcs8: parsed.privateKeyPkcs8,
-        createdAt: typeof parsed.createdAt === "string" ? parsed.createdAt : new Date().toISOString(),
+        createdAt: typeof parsed.createdAt === "string" ? parsed.createdAt : UNKNOWN_CREATED_AT,
       };
     }
   } catch {

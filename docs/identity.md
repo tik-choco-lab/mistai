@@ -17,6 +17,9 @@ repeat them.
   A `did:key` whose public key is a small-order point or a non-canonical encoding is not accepted:
   `isEd25519DidKey` and `verifyStringWithDid` return `false`, `ed25519PublicKeyFromDidKey` returns
   `undefined`, and the `didKeyFrom*` helpers throw. Generated keys are never affected.
+
+  `parseStoredDidIdentity` sets `createdAt` to `1970-01-01T00:00:00.000Z` when the record has none. Up to 0.11.0
+  it used the current time, so saving the result again made an old key look new.
 - **stableStringify**: the deterministic JSON that is signed. Object keys are sorted by UTF-16
   code unit, independent of the user's locale, and `undefined` fields are dropped. Up to 0.11.0 keys
   were sorted with `localeCompare`. If your signed wires have field names that differ in case or

@@ -56,6 +56,14 @@ describe("did:key", () => {
     expect(parseStoredDidIdentity("not json")).toBeUndefined();
     expect(parseStoredDidIdentity(JSON.stringify({ ...identity, did: "did:key:zWrongKey" }))).toBeUndefined();
   });
+
+  it("never dates a stored identity without createdAt as new, even after it is saved again", async () => {
+    const { createdAt, ...undated } = await createDidIdentity();
+    const parsed = parseStoredDidIdentity(JSON.stringify(undated));
+    expect(parsed).toEqual({ ...undated, createdAt: "1970-01-01T00:00:00.000Z" });
+    expect(parseStoredDidIdentity(JSON.stringify(parsed))).toEqual(parsed);
+    expect(Date.parse(parsed!.createdAt)).toBeLessThan(Date.parse(createdAt));
+  });
 });
 
 describe("stableStringify", () => {

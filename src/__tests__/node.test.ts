@@ -157,6 +157,33 @@ describe("Network DID transport", () => {
     network.destroy();
   });
 
+  it("follows a replaced DID only in a new network, which does not take over the old DID's node id or grants", async () => {
+    const [before, after, friend] = await Promise.all([createDidIdentity(), createDidIdentity(), createDidIdentity()]);
+    const grant = await issueGrant(friend, { aud: before.did, rel: "guest", use: "ai", act: ["infer"] });
+    const createNode = vi.fn((id: string) => new FakeMistNode(id));
+    const peerAuth = { identity: before };
+    const open = new Network({ createNode, peerAuth });
+    const onError = vi.fn();
+    const reloaded = new Network({ createNode, peerAuth: { identity: after, grants: [grant], onError } });
+    try {
+      await open.join("room");
+      peerAuth.identity = after;
+      await expect(open.join("room")).rejects.toThrow("cannot change");
+      expect(createNode).toHaveBeenCalledTimes(1);
+
+      await reloaded.join("room");
+      const expected = await nodeIdForDid(after.did);
+      expect(reloaded.id).toBe(expected);
+      expect(expected).not.toBe(await nodeIdForDid(before.did));
+      const node: FakeMistNode = createNode.mock.results[1].value;
+      expect(node.nodeId).toBe(expected);
+      expect(node.sent.length).toBeGreaterThan(0);
+      for (const { payload } of node.sent) expect(new TextDecoder().decode(payload)).not.toContain(before.did);
+      expect(reloaded.trustedRoots).toEqual([after.did]);
+      expect(onError).toHaveBeenCalledTimes(1);
+    } finally { open.destroy(); reloaded.destroy(); }
+  });
+
   it("consumes authentication messages and preserves ordered legacy protocol callbacks", async () => {
     const [provider, holder] = await Promise.all([createDidIdentity(), createDidIdentity()]);
     const holderNode = await nodeIdForDid(holder.did);
