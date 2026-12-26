@@ -11,6 +11,18 @@
 
 </div>
 
+**从 0.11.0 升级时的破坏性变更（DID 配对）**
+
+Grant v1 取代了 `DelegationV1` 和 `mistl-cap-v1`，旧凭证将失效。
+**所有已配对的设备都需要重新配对。** 请保留现有的 DID 和密钥。
+
+1. 将应用更新到支持 Grant v1 的版本。如果使用 mistl，请先将其升级到 v0.4.0-beta.4 或更高的支持 Grant v1 的版本。
+2. 在每台设备上打开应用的配对界面，按所需用途发起申请。签发方核对设备和用途后批准申请。
+3. 如果此前单独获得了 AI 使用权限，请提供方重新签发相应的 Grant。
+4. 在每台设备上重新加入房间，确认可以使用获准的服务。
+
+[开发者迁移步骤和 API 对照表（英文）](docs/identity.md#moving-from-delegations-and-capabilities)
+
 ---
 
 房间里的某一个对等端持有 API 密钥和模型端点。同一房间中的其他人无需看到该密钥，就能使用它 ——
@@ -31,7 +43,7 @@
 | **OpenAI 隧道** | 通过房间代理任意 OpenAI 兼容端点，让对话协议无法表达的功能也能使用 |
 | **密钥不出门** | 消费方的请求不携带凭据；由提供方用自己的凭据转发到上游 |
 | **可选的 preact UI** | 状态指示器、提供方面板，以及共用的三标签设置界面 |
-| **可携带的身份** | DID 委派链让同一个人在不同来源与设备上被识别为同一身份 |
+| **可携带的身份** | 通过签名的 Grant 按用途为每台设备授权 |
 
 ## 安装
 
@@ -122,7 +134,7 @@ room.onMessage((fromId, bytes) => {
 | `@tik-choco/mistai/preact` | 钩子、状态与日志组件、共用设置界面 |
 | `@tik-choco/mistai/dom` | 无需安装 Preact 的命令式共用设置界面 |
 | `@tik-choco/mistai/llm-config` | localStorage 中跨应用共享的 LLM 配置 |
-| `@tik-choco/mistai/identity` | DID 委派链、节点身份认证、签名能力凭证 |
+| `@tik-choco/mistai/identity` | DID 密钥、节点身份认证、签名的 Grant |
 | `@tik-choco/mistai/service-api` | mistl HTTP 管理与用量 API（服务端） |
 
 聊天请求可通过 `signal`、`strictModel` 和 `retry` 控制取消、严格模型选择与重试。
@@ -162,7 +174,7 @@ try {
 
 - [`docs/protocol.md`](docs/protocol.md) —— 消息清单、OpenAI 隧道、传输层注入，以及在单个节点上
   运行多套栈
-- [`docs/identity.md`](docs/identity.md) —— DID 委派链
+- [`docs/identity.md`](docs/identity.md) —— DID 与 Grant 迁移指南
 
 ## 状态
 

@@ -66,9 +66,26 @@ See [Peer identity and grants](api.md#peer-identity-and-grants) for the options 
 
 ## Moving from delegations and capabilities
 
-`DelegationV1` has no purpose, so a key that was only meant for chat could act as its owner everywhere. It is not
-accepted any more, and there is no setting to accept it. mistl no longer reads `mistl-cap-v1` either.
-DIDs and keys do not change. Everybody has to be paired, or given a grant, again.
+**Breaking change for DID pairing.** Grant v1 replaces `DelegationV1` and `mistl-cap-v1`.
+Neither old format is accepted. There is no compatibility switch or automatic conversion.
+**Pair every previously paired device again**, keeping its existing DID and keys.
+
+### Re-pair each device
+
+1. Update the issuing app and all devices to versions that support Grant v1. If you use mistl,
+   update it first to **v0.4.0-beta.4 or a later version with Grant v1 support**.
+   v0.4.0-beta.3 and earlier cannot issue these grants.
+2. Open the app's pairing screen on the device and request a new grant for each required use.
+   On the issuing side, check the device and requested permissions before approving.
+3. Ask the provider to reissue any separately granted AI access for the device's DID.
+   AI inference requires `use: "ai"`, `act: "infer"` and `res: "*"`. A chat grant alone does not cover it.
+4. Rejoin the room on that device and check that the authorized service is available.
+   Repeat for every other device, even if they belong to the same person.
+
+### Update the app
+
+Use the pairing screens or `requestGrants` from `@tik-choco/mistseed/auth`. Save the new grants
+and load them into `peerAuth.grants` when creating the next `Network` (see [Grants](#grants)).
 
 | Up to 0.11.0 | Now |
 |---|---|

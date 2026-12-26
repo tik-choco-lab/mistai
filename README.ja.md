@@ -11,6 +11,18 @@
 
 </div>
 
+**0.11.0 からの破壊的変更（DID ペアリング）**
+
+Grant v1 への移行で `DelegationV1` と `mistl-cap-v1` は使えなくなります。
+**ペアリング済みの全端末で再ペアリングが必要です。** DID と鍵はそのまま使えます。
+
+1. アプリを Grant v1 対応版に更新します。mistl を併用する場合は、先に mistl を v0.4.0-beta.4 以降の Grant v1 対応版に更新します。
+2. 各端末でアプリのペアリング画面を開き、必要な用途を指定して申請します。発行側で端末と用途を確認し、承認します。
+3. 個別に付与していた AI 利用権限も、提供者に Grant として再発行してもらいます。
+4. 端末ごとにルームに入り直し、許可したサービスが使えることを確認します。
+
+[開発者向けの移行手順と API 対応表（英語）](docs/identity.md#moving-from-delegations-and-capabilities)
+
 ---
 
 ルームの中の1ピアが API キーとモデルのエンドポイントを持ちます。同じルームの他の全員は、その
@@ -32,7 +44,7 @@ TypeScript 製、ブラウザ向けです。トランスポートは同梱して
 | **OpenAI トンネル** | OpenAI 互換エンドポイントをルーム越しに中継。チャットプロトコルが表現できない機能もそのまま使える |
 | **キーは持ち主のもとに** | コンシューマのリクエストは資格情報を含まない。プロバイダが自分の資格情報で上流へ転送する |
 | **preact UI（任意）** | ステータス表示、プロバイダパネル、共通の3タブ設定画面 |
-| **持ち運べる identity** | DID 委譲チェーンにより、オリジンやデバイスをまたいで同一人物として認識される |
+| **持ち運べる identity** | 署名付き Grant で各端末に用途ごとの権限を付与できる |
 
 ## 導入
 
@@ -123,7 +135,7 @@ room.onMessage((fromId, bytes) => {
 | `@tik-choco/mistai/preact` | フック、ステータス・ログのコンポーネント、共通設定画面 |
 | `@tik-choco/mistai/dom` | Preact 不要の命令的 API による共通設定画面 |
 | `@tik-choco/mistai/llm-config` | localStorage 上のアプリ横断 LLM 設定 |
-| `@tik-choco/mistai/identity` | DID 委譲チェーン、ピア認証、署名付きケイパビリティ |
+| `@tik-choco/mistai/identity` | DID 鍵、ピア認証、署名付き Grant |
 | `@tik-choco/mistai/service-api` | mistl の HTTP 管理・利用量 API（サーバー側） |
 
 チャットは `signal`・`strictModel`・`retry` で要求単位の中断・モデル選択・再試行を制御できます。
@@ -165,7 +177,7 @@ try {
 
 - [`docs/protocol.md`](docs/protocol.md) — メッセージ一覧、OpenAI トンネル、トランスポートの
   注入、1つのノード上で複数スタックを動かす方法
-- [`docs/identity.md`](docs/identity.md) — DID 委譲チェーン
+- [`docs/identity.md`](docs/identity.md) — DID と Grant への移行
 
 ## ステータス
 
